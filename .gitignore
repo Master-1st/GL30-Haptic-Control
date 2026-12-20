@@ -131,5 +131,9 @@ hardware/pcb/**/User_*.PcbLib
 hardware/pcb/**/GL30_Adjusted_User.PcbLib
 hardware/pcb/**/GL30_J4_Header.PcbLib
 hardware/pcb/**/History/
+# Per-unit calibration and local Keil output
+firmware-stm32/config/commissioned.local.h
+firmware-stm32/cubemx/GL30_AMOLED_V7/MDK-ARM/R11_*/
+firmware-stm32/cubemx/GL30_AMOLED_V7/MDK-ARM/R10_*/
 hardware/pcb/**/__Previews/
 hardware/pcb/**/*.PrjPcbStructure

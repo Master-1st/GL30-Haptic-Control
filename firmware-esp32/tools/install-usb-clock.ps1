@@ -1,10 +1,14 @@
 [CmdletBinding()]
 param(
-    [string]$DeviceSerial = 'AC:27:6E:D2:F6:5C',
-    [string]$Python = 'G:\Agent\.tools\esp-idf-tools\python_env\idf5.5_py3.14_env\Scripts\python.exe',
+    [string]$DeviceSerial,
+    [string]$Python,
     [switch]$Remove
 )
 $ErrorActionPreference = 'Stop'
+if (-not $Remove -and $DeviceSerial -notmatch '^[0-9A-Za-z:_-]+$') {
+    throw 'Pass -DeviceSerial with the serial number of your GL30.'
+}
+if (-not $Python) { $Python = (Get-Command python.exe -ErrorAction Stop).Source }
 $scriptPath = Join-Path $PSScriptRoot 'usb_clock.py'
 $pythonWindowless = Join-Path (Split-Path -Parent $Python) 'pythonw.exe'
 $projectPath = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path

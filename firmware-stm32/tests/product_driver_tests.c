@@ -1,4 +1,5 @@
 /* Exercise the real product DRV8316 transport/status/configuration code. */
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,6 +12,8 @@
 #define __MAIN_H
 #define SPI3 3
 #define TIM1 1
+#define LL_TIM_COUNTERDIRECTION_UP 0u
+#define LL_TIM_COUNTERDIRECTION_DOWN (1u << 4)
 #define GPIOA 1
 #define GPIOB 2
 #define LL_GPIO_PIN_3 (1u << 3)
@@ -26,7 +29,34 @@
 #define DRV8316_NSS_GPIO_Port 2
 #define DRV8316_NSS_Pin 64
 
-enum { TRACE_CAPACITY = 64 };
+enum {
+  TRACE_CAPACITY = 64,
+  PWM_GUARD_TICKS = 160u,
+  PWM_LIMIT_CYCLES = 1700u,
+  PWM_CYCLE_START = 100u
+};
+
+static struct {
+  volatile uint32_t CYCCNT;
+} fake_dwt;
+#define DWT (&fake_dwt)
+
+typedef struct {
+  uint32_t direction;
+  uint32_t counter;
+  uint32_t preload[3];
+  uint32_t active[3];
+  uint32_t ticks_on_release;
+  uint32_t cycles_on_release;
+  unsigned armed_writes;
+  unsigned unprotected_writes;
+  bool updates_enabled;
+  bool cross_on_first_write;
+  bool break_on_release;
+  bool fault_pin_low_on_release;
+} fake_pwm_timer_t;
+
+static fake_pwm_timer_t fake_pwm;
 
 static uint16_t active_reply;
 static uint8_t device_regs[64];
@@ -478,15 +508,55 @@ static bool fake_tim_is_brk_active(int timer) {
   return fake_brk_active;
 }
 
+static void fake_tim_update_event(void) {
+  if (fake_pwm.updates_enabled) {
+    memcpy(fake_pwm.active, fake_pwm.preload, sizeof(fake_pwm.active));
+  }
+}
+
+static void fake_tim_set_compare(unsigned channel, uint32_t value) {
+  fake_pwm.preload[channel] = value;
+  /* Safe-off raises DRVOFF before staging its own neutral compares. */
+  if (!drvoff_high) {
+    if (primask != 1u || fake_pwm.updates_enabled) {
+      fake_pwm.unprotected_writes++;
+    }
+    fake_pwm.armed_writes++;
+    if (fake_pwm.armed_writes == 1u && fake_pwm.cross_on_first_write) {
+      fake_pwm.direction = LL_TIM_COUNTERDIRECTION_UP;
+      fake_pwm.counter = 1u;
+      fake_tim_update_event();
+    }
+  }
+}
+
+static void LL_TIM_EnableUpdateEvent(int timer) {
+  (void)timer;
+  fake_pwm.updates_enabled = true;
+  fake_pwm.counter -= fake_pwm.ticks_on_release;
+  fake_dwt.CYCCNT += fake_pwm.cycles_on_release;
+  if (fake_pwm.break_on_release) {
+    fake_brk_active = true;
+    moe = false;
+  }
+  if (fake_pwm.fault_pin_low_on_release) {
+    n_fault_high = false;
+  }
+}
+
 #define LL_TIM_EnableIT_BRK(x) ((void)(x), fake_tim_enable_brk())
 #define LL_TIM_DisableAllOutputs(x) ((void)(x), moe = false)
 #define LL_TIM_EnableAllOutputs(x) ((void)(x), fake_tim_enable_moe())
 #define LL_TIM_IsEnabledAllOutputs(x) ((void)(x), moe)
 #define LL_TIM_ClearFlag_BRK(x) fake_tim_clear_brk((x))
 #define LL_TIM_IsActiveFlag_BRK(x) fake_tim_is_brk_active((x))
-#define LL_TIM_OC_SetCompareCH1(x, y) ((void)(x), (void)(y))
-#define LL_TIM_OC_SetCompareCH2(x, y) ((void)(x), (void)(y))
-#define LL_TIM_OC_SetCompareCH3(x, y) ((void)(x), (void)(y))
+#define LL_TIM_GetDirection(x) ((void)(x), fake_pwm.direction)
+#define LL_TIM_GetCounter(x) ((void)(x), fake_pwm.counter)
+#define LL_TIM_IsEnabledUpdateEvent(x) ((void)(x), fake_pwm.updates_enabled)
+#define LL_TIM_DisableUpdateEvent(x) ((void)(x), fake_pwm.updates_enabled = false)
+#define LL_TIM_OC_SetCompareCH1(x, y) ((void)(x), fake_tim_set_compare(0u, (y)))
+#define LL_TIM_OC_SetCompareCH2(x, y) ((void)(x), fake_tim_set_compare(1u, (y)))
+#define LL_TIM_OC_SetCompareCH3(x, y) ((void)(x), fake_tim_set_compare(2u, (y)))
 
 #include "../drivers/drv8316_spi.c"
 #include "../drivers/drv8316.c"
@@ -522,6 +592,9 @@ static void normal(void) {
   device_regs[GL30_DRV8316_REG_STAT0] = 0x08u;
   device_regs[GL30_DRV8316_REG_CTRL1] = 0x06u;
   primask = 0u;
+  fake_dwt.CYCCNT = 0u;
+  fake_pwm = (fake_pwm_timer_t){
+      .direction = LL_TIM_COUNTERDIRECTION_DOWN, .updates_enabled = true};
   fake_us = 0u;
   transfer_deadline_start_us = 0u;
   rx_ready = false;
@@ -1277,6 +1350,169 @@ static void test_arm_cancellation_and_break_races(void) {
         "arming does not mask IRQs across SPI or the millisecond delay");
 }
 
+static void arm_pwm_commit_fixture(void) {
+  init_driver();
+  CHECK(configure_and_verify() &&
+            gl30_drv8316_arm(gl30_drv8316_off_generation_snapshot()),
+        "PWM commit fixture configures, verifies, and arms the bridge");
+  fake_pwm.counter = PWM_GUARD_TICKS + 1u;
+  fake_dwt.CYCCNT = PWM_CYCLE_START;
+  fake_pwm.armed_writes = 0u;
+  fake_pwm.unprotected_writes = 0u;
+  fake_tim_update_event();
+}
+
+static bool commit_test_frame(uint32_t cycle_start) {
+  return gl30_drv8316_commit_pwm(0.375f, 0.5f, 0.625f, cycle_start);
+}
+
+static void check_pwm_rejection(bool committed, const char *message) {
+  CHECK(!committed && drvoff_high && !moe &&
+            !gl30_drv8316_outputs_enabled() && primask == 0u,
+        message);
+}
+
+static void check_pwm_rejection_before_write(bool committed,
+                                             const char *message) {
+  check_pwm_rejection(committed, message);
+  CHECK(fake_pwm.armed_writes == 0u,
+        "a rejected PWM request writes no compares while DRVOFF is released");
+}
+
+static void test_pwm_commit_updates_all_three_phases(void) {
+  arm_pwm_commit_fixture();
+  uint32_t before[3];
+  memcpy(before, fake_pwm.active, sizeof(before));
+  fake_dwt.CYCCNT = PWM_CYCLE_START + PWM_LIMIT_CYCLES - 1u;
+  fake_pwm.ticks_on_release = PWM_GUARD_TICKS;
+
+  CHECK(commit_test_frame(PWM_CYCLE_START),
+        "commit accepts the last allowed DWT cycle and one remaining timer tick after release");
+  CHECK(fake_pwm.armed_writes == 3u && fake_pwm.unprotected_writes == 0u,
+        "all three compares are written with interrupts and update events disabled");
+  CHECK(fake_pwm.updates_enabled && primask == 0u && moe && !drvoff_high &&
+            gl30_drv8316_outputs_enabled(),
+        "successful commit restores update events and PRIMASK with outputs active");
+  CHECK(memcmp(fake_pwm.active, before, sizeof(before)) == 0,
+        "staging updates leaves the current output frame intact");
+
+  fake_tim_update_event();
+  const uint32_t period = GL30_TIM1_ARR + 1u;
+  const uint32_t expected[3] = {3u * period / 8u, period / 2u,
+                                5u * period / 8u};
+  CHECK(memcmp(fake_pwm.active, expected, sizeof(expected)) == 0,
+        "the next update event applies all three requested duties together");
+}
+
+static void test_pwm_commit_rejects_closed_window(void) {
+  arm_pwm_commit_fixture();
+  fake_pwm.counter = PWM_GUARD_TICKS;
+  check_pwm_rejection_before_write(commit_test_frame(PWM_CYCLE_START),
+                                   "the exact timer guard boundary closes the bridge");
+
+  arm_pwm_commit_fixture();
+  fake_pwm.direction = LL_TIM_COUNTERDIRECTION_UP;
+  check_pwm_rejection_before_write(commit_test_frame(PWM_CYCLE_START),
+                                   "up-counting rejects the commit and closes the bridge");
+
+  arm_pwm_commit_fixture();
+  fake_dwt.CYCCNT = PWM_CYCLE_START + PWM_LIMIT_CYCLES;
+  check_pwm_rejection_before_write(commit_test_frame(PWM_CYCLE_START),
+                                   "the exact DWT deadline rejects the commit and closes the bridge");
+
+  arm_pwm_commit_fixture();
+  fake_pwm.updates_enabled = false;
+  check_pwm_rejection_before_write(commit_test_frame(PWM_CYCLE_START),
+                                   "preexisting UDIS rejects the commit and closes the bridge");
+  CHECK(!fake_pwm.updates_enabled, "commit preserves preexisting UDIS");
+}
+
+static void test_pwm_commit_requires_enabled_and_healthy_bridge(void) {
+  arm_pwm_commit_fixture();
+  gl30_drv8316_safe_off();
+  moe = true;
+  drvoff_high = false;
+  check_pwm_rejection_before_write(commit_test_frame(PWM_CYCLE_START),
+                                   "hardware enable without driver authorization cannot commit");
+
+  arm_pwm_commit_fixture();
+  moe = false;
+  check_pwm_rejection_before_write(commit_test_frame(PWM_CYCLE_START),
+                                   "an armed driver still requires live MOE");
+
+  arm_pwm_commit_fixture();
+  fake_brk_active = true;
+  check_pwm_rejection_before_write(commit_test_frame(PWM_CYCLE_START),
+                                   "a preexisting TIM1 break blocks the commit");
+
+  arm_pwm_commit_fixture();
+  n_fault_high = false;
+  check_pwm_rejection_before_write(commit_test_frame(PWM_CYCLE_START),
+                                   "asserted PB12 blocks the commit even before BRK is seen");
+}
+
+static void test_pwm_commit_rejects_nonfinite_duties(void) {
+  arm_pwm_commit_fixture();
+  check_pwm_rejection_before_write(
+      gl30_drv8316_commit_pwm(NAN, 0.5f, 0.5f, PWM_CYCLE_START),
+      "a NaN phase A cannot open a PWM update");
+
+  arm_pwm_commit_fixture();
+  check_pwm_rejection_before_write(
+      gl30_drv8316_commit_pwm(0.5f, INFINITY, 0.5f, PWM_CYCLE_START),
+      "a positive infinite phase B cannot open a PWM update");
+
+  arm_pwm_commit_fixture();
+  check_pwm_rejection_before_write(
+      gl30_drv8316_commit_pwm(0.5f, 0.5f, -INFINITY, PWM_CYCLE_START),
+      "a negative infinite phase C cannot open a PWM update");
+}
+
+static void test_pwm_commit_rechecks_timer_and_break(void) {
+  arm_pwm_commit_fixture();
+  uint32_t before[3];
+  memcpy(before, fake_pwm.active, sizeof(before));
+  fake_pwm.cross_on_first_write = true;
+  check_pwm_rejection(commit_test_frame(PWM_CYCLE_START),
+                      "crossing the timer bottom after the first compare write shuts the bridge off");
+  CHECK(fake_pwm.armed_writes != 0u && fake_pwm.unprotected_writes == 0u &&
+            fake_pwm.updates_enabled &&
+            memcmp(fake_pwm.active, before, sizeof(before)) == 0,
+        "the underflow during staging cannot transfer a partial PWM frame");
+
+  arm_pwm_commit_fixture();
+  fake_pwm.ticks_on_release = fake_pwm.counter;
+  check_pwm_rejection(commit_test_frame(PWM_CYCLE_START),
+                      "CNT reaching zero when updates resume shuts the bridge off");
+
+  arm_pwm_commit_fixture();
+  fake_dwt.CYCCNT = PWM_CYCLE_START + PWM_LIMIT_CYCLES - 1u;
+  fake_pwm.cycles_on_release = 1u;
+  check_pwm_rejection(commit_test_frame(PWM_CYCLE_START),
+                      "the DWT deadline reached as updates resume shuts the bridge off");
+
+  arm_pwm_commit_fixture();
+  fake_pwm.break_on_release = true;
+  check_pwm_rejection(commit_test_frame(PWM_CYCLE_START),
+                      "an asynchronous hardware break during commit shuts the bridge off");
+
+  arm_pwm_commit_fixture();
+  fake_pwm.fault_pin_low_on_release = true;
+  check_pwm_rejection(commit_test_frame(PWM_CYCLE_START),
+                      "PB12 falling as updates resume shuts the bridge off");
+}
+
+static void test_pwm_commit_handles_dwt_wrap(void) {
+  arm_pwm_commit_fixture();
+  fake_dwt.CYCCNT = 3u;
+  primask = 1u;
+  CHECK(commit_test_frame(UINT32_MAX - 8u),
+        "a short elapsed interval across DWT rollover permits a commit");
+  CHECK(fake_pwm.armed_writes == 3u && fake_pwm.unprotected_writes == 0u &&
+            fake_pwm.updates_enabled && primask == 1u,
+        "a wrapped commit stages a full frame and preserves an originally masked caller");
+}
+
 int main(void) {
   test_status_normalization();
   test_stale_fifo_and_late_ready();
@@ -1292,6 +1528,12 @@ int main(void) {
   test_startup_verify_cancellation_and_invalidation();
   test_startup_verification_lifecycle();
   test_arm_cancellation_and_break_races();
+  test_pwm_commit_updates_all_three_phases();
+  test_pwm_commit_rejects_closed_window();
+  test_pwm_commit_requires_enabled_and_healthy_bridge();
+  test_pwm_commit_rejects_nonfinite_duties();
+  test_pwm_commit_rechecks_timer_and_break();
+  test_pwm_commit_handles_dwt_wrap();
   printf("product driver: %u checks, %u failed\n", checks, failed);
   return failed == 0u ? 0 : 1;
 }

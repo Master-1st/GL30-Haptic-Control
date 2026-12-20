@@ -128,11 +128,33 @@ bool gl30_foc_apply_command(gl30_foc_state_t *state, const gl30_haptic_command_t
   /* A transport nonce is not a new effect. Compare normalized commands so
    * repeated clamped parameters also preserve the logical detent and ramp. */
   previous.commandNonce = state->active_command.commandNonce;
+  /* GL + uint16 is a press edge, never a persistent haptic profile.
+   * A repeated frame (or a return to texture zero) must not reset detents. */
+  const uint32_t tag = command->textureId;
+  const bool click = (tag >> 16) == 0x474cu;
+  const uint16_t seq = (uint16_t)tag;
+  if (previous.leaseGeneration != command->leaseGeneration)
+    state->click_sequence = 0u;
+  if (click || (previous.textureId >> 16) == 0x474cu)
+    previous.textureId = tag;
   if (memcmp(&previous, &state->active_command, sizeof(previous)) != 0) {
+    state->click_ticks = 0u;
     state->detent_initialized = false;
     state->haptic_transition_from_nm = state->haptic_torque_nm;
     state->haptic_transition_pending = true;
     state->haptic_transition_ticks = 0u;
+  }
+  if (click && seq != 0u && (state->click_sequence == 0u ||
+      (uint16_t)(seq - state->click_sequence) < 0x8000u) && seq != state->click_sequence) {
+    state->click_sequence = seq;
+    if (state->click_cooldown == 0u && state->detent_initialized &&
+        state->haptic_transition_ticks == 0u && !state->haptic_transition_pending &&
+        (command->modeFlags & (GL30_HAPTIC_DETENT | GL30_HAPTIC_POSITION |
+                              GL30_HAPTIC_VELOCITY)) == GL30_HAPTIC_DETENT &&
+        state->command_torque_limit_nm > 0.0f && fabsf(state->velocity_rad_s) < 1.0f) {
+      state->click_ticks = 16u;
+      state->click_cooldown = 300u;
+    }
   }
   return true;
 }
@@ -300,7 +322,7 @@ static gl30_foc_output_t foc_tick(
   state->v_d_v = v_d;
   state->v_q_v = v_q;
   state->vbus_v = vbus_v;
-  state->torque_estimate_nm = i_q * GL30_MOTOR_KT_NM_PER_A;
+  state->torque_estimate_nm = GL30_PHASE_DIRECTION * i_q * GL30_MOTOR_KT_NM_PER_A;
   state->current_ticks++;
   return output;
 }
@@ -324,6 +346,7 @@ void gl30_foc_force_zero(gl30_foc_state_t *state) {
     return;
   }
   state->torque_command_nm = 0.0f;
+  state->click_ticks = 0u;
   state->haptic_torque_nm = 0.0f;
   state->detent_initialized = false;
   state->detent_position = 0;

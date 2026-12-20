@@ -6,13 +6,6 @@
 #include <stdlib.h>
 #include <time.h>
 
-#ifndef GL30_FAST_MENU_RING
-#define GL30_FAST_MENU_RING 1
-#endif
-#ifndef GL30_WRAP_MENU_PHASE
-#define GL30_WRAP_MENU_PHASE 1
-#endif
-
 extern const uint8_t gl30_font_body[],gl30_font_title[],gl30_font_digits[],gl30_font_small[];
 extern const uint16_t gl30_summit[466*466];
 static const char *names_en[]={"Timer","Volume","Stopwatch","Alarm","Weather","Haptics","Settings","Calendar","Lighting"};
@@ -22,8 +15,8 @@ static const char *effects_zh[]={"随功能","常亮","呼吸","流动"};
 static const char *color_names_en[]={"Orange","Gold","Green","Purple","Rose","Lemon"};
 static const char *color_names_zh[]={"橙色","金色","绿色","紫色","玫红","浅柠黄"};
 static const uint32_t colors[]={0xff9b51,0xffd166,0x91db9f,0xc29bff,0xf390b6,0xe5e99a};
-static const uint32_t app_colors[]={0xffad68,0x83dce8,0xe1e986,0xf497aa,0xffd47c,0xb5a1ff,0xb9c9d9,0x91dcab,0xffc77d};
-static const uint32_t WHITE=0xf5f1e8, MUTED=0x87939d, BLUE=0x55c9ff;
+static const uint32_t app_colors[]={0xffad68,0x8cdafa,0x8ad6c1,0xf5be84,0xefc78f,0xa8b7e0,0xb0c5d5,0x9bd4bb,0xffc77d};
+static const uint32_t WHITE=0xf5f1e8, MUTED=0xa2acb4, BLUE=0x8cdafa, TRACK=0x26343d;
 static int16_t offset_x;
 static gl30_render_profile render_profile;
 static uint8_t menu_render_mode;
@@ -35,6 +28,11 @@ static const char *tr(const gl30_model *s,const char *en,const char *zh) { retur
 static const char *app_name(const gl30_model *s,int app) { return is_zh(s)?names_zh[app]:names_en[app]; }
 static const char *effect_name(const gl30_model *s,int effect) { return is_zh(s)?effects_zh[effect]:effects_en[effect]; }
 static const char *color_name(const gl30_model *s,int color) { return is_zh(s)?color_names_zh[color]:color_names_en[color]; }
+static const char *feel_name(const gl30_model *s) {
+    static const char *en[]={"Soft","Standard","Crisp"};
+    static const char *zh[]={"轻柔","标准","清晰"};
+    return is_zh(s)?zh[s->feel_profile]:en[s->feel_profile];
+}
 static uint16_t rgb(uint32_t c) { return (uint16_t)(((c>>19)&31)<<11 | ((c>>10)&63)<<5 | ((c>>3)&31)); }
 static float bound(float v,float lo,float hi) { return v<lo?lo:v>hi?hi:v; }
 static uint32_t dim(uint32_t c,float a) {
@@ -773,15 +771,6 @@ static void motor_status(const gl30_model *s) {
     circle((float)(x+3),443,2.5f,color);
     text(x+14,432,label,gl30_font_small,color);
 }
-static void settings_card(int y,const char *label,const char *value,bool selected,uint32_t accent) {
-    /* A quiet selection marker, with no button-shaped web form cards. */
-    if(selected) line(80,(float)y+12,80,(float)y+42,3,accent);
-    text(100,y+10,label,gl30_font_body,selected?WHITE:MUTED);
-    if(value && value[0]) {
-        int w=gl30_type_width(GL30_TYPE_BODY,value);
-        text(366-w,y+10,value,gl30_font_body,selected?accent:MUTED);
-    }
-}
 static const float oct_sin[8]={0.0f,0.70710678f,1.0f,0.70710678f,0.0f,-0.70710678f,-1.0f,-0.70710678f};
 static const float oct_cos[8]={1.0f,0.70710678f,0.0f,-0.70710678f,-1.0f,-0.70710678f,0.0f,0.70710678f};
 static void icon(int app,float x,float y,float scale,uint32_t c) {
@@ -789,7 +778,12 @@ static void icon(int app,float x,float y,float scale,uint32_t c) {
 #define L(a,b,d,e) line(x+(a)*scale,y+(b)*scale,x+(d)*scale,y+(e)*scale,w,c)
 #define A(a,b,r,start,sweep) arc(x+(a)*scale,y+(b)*scale,(r)*scale,start,sweep,w,c)
     switch(app) {
-    case GL30_TIMER: case GL30_STOPWATCH:
+    case GL30_TIMER:
+        L(-13,-17,13,-17); L(-13,17,13,17);
+        L(-10,-17,-10,-10); L(10,-17,10,-10);
+        L(-10,-10,10,10); L(10,-10,-10,10);
+        L(-10,10,-10,17); L(10,10,10,17); break;
+    case GL30_STOPWATCH:
         A(0,2,16,0,360); L(-6,-21,6,-21); L(0,-20,0,-15); L(12,-13,16,-17);
         L(0,2,0,-8); L(0,2,8,6); break;
     case GL30_VOLUME:
@@ -854,13 +848,18 @@ static void menu_fast_arc(float x,float y,float radius,float start,float sweep,f
 /* One restrained line-symbol family at every carousel depth. Geometry never
  * switches as an item reaches the front; only size and luminance change. */
 static void menu_icon_flat(int app,float x,float y,float scale,float depth) {
-    float light=0.30f+0.70f*depth;
+    float light=0.34f+0.66f*depth;
     uint32_t ink=dim(WHITE,light),accent=dim(app_colors[app],light);
 #define L(a,b,d,e) menu_fast_line(x+(a)*scale,y+(b)*scale,x+(d)*scale,y+(e)*scale,scale,ink)
 #define A(a,b,r,start,sweep) menu_fast_arc(x+(a)*scale,y+(b)*scale,(r)*scale,start,sweep,scale,ink)
 #define C(a,b,d,e) menu_fast_line(x+(a)*scale,y+(b)*scale,x+(d)*scale,y+(e)*scale,scale,accent)
     switch(app) {
-    case GL30_TIMER: case GL30_STOPWATCH:
+    case GL30_TIMER:
+        L(-13,-17,13,-17); L(-13,17,13,17);
+        L(-10,-17,-10,-10); L(10,-17,10,-10);
+        C(-10,-10,10,10); C(10,-10,-10,10);
+        L(-10,10,-10,17); L(10,10,10,17); break;
+    case GL30_STOPWATCH:
         A(0,2,16,0,360); L(-5,-20,5,-20); L(0,-20,0,-14); L(12,-12,16,-16);
         C(0,2,0,-8); C(0,2,8,6); break;
     case GL30_VOLUME:
@@ -894,8 +893,7 @@ static void menu_icon_flat(int app,float x,float y,float scale,float depth) {
 #undef L
 }
 static void get_date(const gl30_model *s,struct tm *result) {
-    /* The product demo uses Beijing time; the API always accepts real Unix time. */
-    time_t seconds=(time_t)(s->epoch_seconds+s->elapsed_ms/1000+8*3600);
+    time_t seconds=(time_t)gl30_model_local_seconds(s);
 #ifdef _WIN32
     gmtime_s(result,&seconds);
 #else
@@ -905,155 +903,333 @@ static void get_date(const gl30_model *s,struct tm *result) {
 static void photo(void) {
     OLED_BlitRGB565(offset_x,0,466,466,gl30_summit);
 }
-static void home(const gl30_model *s) {
-    char buf[80]; struct tm date; get_date(s,&date); photo();
-    if(s->epoch_seconds) {
-        snprintf(buf,sizeof(buf),"%02d:%02d",date.tm_hour,date.tm_min);
-        int width=gl30_type_width(GL30_TYPE_WATCH,buf);
-        gl30_type_draw(GL30_TYPE_WATCH,(466-width)/2+offset_x,60,buf,rgb(WHITE));
-        if(is_zh(s)) {
-            static const char *week[]={"日","一","二","三","四","五","六"};
-            snprintf(buf,sizeof(buf),"周%s · %d/%d",week[date.tm_wday],date.tm_mon+1,date.tm_mday);
-            centered_fit(157,buf,gl30_font_small,NULL,340,0xdce5ed);
-        } else {
-            static const char *week[]={"SUN","MON","TUE","WED","THU","FRI","SAT"};
-            snprintf(buf,sizeof(buf),"%s · %d/%d",week[date.tm_wday],date.tm_mon+1,date.tm_mday);
-            centered_fit(157,buf,gl30_font_small,NULL,340,0xdce5ed);
+
+/* One sine/cosine pair advances the scale. The bottom sector leaves room for
+ * the motor-status text on the glass. */
+static void dial_ticks(float start,float sweep,int divisions,int major_every,
+                       uint32_t major_color,uint32_t minor_color) {
+    float angle=start*0.01745329252f;
+    float step=sweep*0.01745329252f/divisions;
+    float sine=sinf(angle),cosine=cosf(angle);
+    float step_sine=sinf(step),step_cosine=cosf(step);
+    int ends=divisions+(sweep<360.0f?1:0);
+    for(int i=0;i<ends;i++) {
+        if(cosine>=-0.94f) {
+            bool major=i%major_every==0;
+            float inner=major?211.0f:218.0f;
+            line(233+inner*sine,233-inner*cosine,233+223*sine,233-223*cosine,
+                 major?2.0f:1.3f,major?major_color:minor_color);
         }
-    } else {
-        centered(68,"--:--",gl30_font_digits,WHITE);
-        centered_fit(150,tr(s,"SET TIME","待校时"),gl30_font_title,gl30_font_body,320,MUTED);
-    }
-    /* Keep the wallpaper visually dominant: weather stays as a light text row
-     * instead of a large icon/badge over the mountain. */
-    centered_fit(371,tr(s,"18° · DEMO","18° · 示例"),gl30_font_small,NULL,280,0xdce5ed);
-    if(s->phase==GL30_RUNNING || s->phase==GL30_PAUSED) {
-        char t[32]; gl30_format_time(s->remaining_ms,true,t,sizeof(t));
-        centered(400,t,gl30_font_body,s->phase==GL30_RUNNING?0xffd166:MUTED);
+        float next_sine=sine*step_cosine+cosine*step_sine;
+        cosine=cosine*step_cosine-sine*step_sine;
+        sine=next_sine;
     }
 }
+
+static void home(const gl30_model *s) {
+    char buf[64];
+    photo();
+    dial_ticks(0,360,12,3,0x8194a0,0x425663);
+    line(233,11,233,24,3,app_colors[GL30_TIMER]);
+    if(s->epoch_seconds) {
+        struct tm date;
+        get_date(s,&date);
+        snprintf(buf,sizeof(buf),"%02d:%02d",date.tm_hour,date.tm_min);
+        int width=gl30_type_width(GL30_TYPE_WATCH,buf);
+        gl30_type_draw(GL30_TYPE_WATCH,(466-width)/2+offset_x,83,buf,rgb(WHITE));
+        if(is_zh(s)) {
+            static const char *week[]={"日","一","二","三","四","五","六"};
+            snprintf(buf,sizeof(buf),"周%s · %02d/%02d",week[date.tm_wday],date.tm_mon+1,date.tm_mday);
+        } else {
+            static const char *week[]={"SUN","MON","TUE","WED","THU","FRI","SAT"};
+            snprintf(buf,sizeof(buf),"%s · %02d/%02d",week[date.tm_wday],date.tm_mon+1,date.tm_mday);
+        }
+        centered(54,buf,gl30_font_small,0xe3ebef);
+    } else {
+        const char *placeholder="--:--";
+        int width=gl30_type_width(GL30_TYPE_WATCH,placeholder);
+        gl30_type_draw(GL30_TYPE_WATCH,(466-width)/2+offset_x,83,placeholder,rgb(WHITE));
+        centered(54,tr(s,"CLOCK UNSET","待校时"),gl30_font_small,0xe3ebef);
+    }
+    if(s->phase==GL30_RUNNING || s->phase==GL30_PAUSED) {
+        char t[32]; gl30_format_time(s->remaining_ms,true,t,sizeof(t));
+        snprintf(buf,sizeof(buf),"%s · %s",tr(s,"Timer","计时"),t);
+        centered(389,buf,gl30_font_small,s->phase==GL30_RUNNING?app_colors[GL30_TIMER]:WHITE);
+    }
+}
+#include "gl30_menu_icons.inc"
+#include "gl30_settings_icons.inc"
+_Static_assert(sizeof(setting_art)/sizeof(setting_art[0])==GL30_SETTINGS_COUNT,"Settings artwork");
+
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#include <string.h>
+/* Sampling many small rows from flash stalls the display's PSRAM copier.
+ * Stage the immutable atlas once before starting the UI, never in a frame.
+ * This is .bss in external RAM and consumes no internal DMA scratch memory. */
+static uint16_t menu_atlas[GL30_MENU_APP_COUNT][sizeof(menu_art[0])/sizeof(uint16_t)]
+    EXT_RAM_BSS_ATTR __attribute__((aligned(64)));
+static uint16_t setting_atlas[GL30_SETTINGS_COUNT][sizeof(setting_art[0])/sizeof(uint16_t)]
+    EXT_RAM_BSS_ATTR __attribute__((aligned(64)));
+#else
+#define setting_atlas setting_art
+#define menu_atlas menu_art
+#endif
+
+void gl30_render_prepare_menu(void) {
+#ifdef ESP_PLATFORM
+    memcpy(menu_atlas,menu_art,sizeof(menu_art));
+    memcpy(setting_atlas,setting_art,sizeof(setting_art));
+#endif
+}
+
+/* One turn is eight Q8 detents. The table includes both quadrant endpoints. */
+_Static_assert(GL30_MENU_APP_COUNT==8, "Update the orbit when adding applications");
+_Static_assert(sizeof(menu_art)/sizeof(menu_art[0])==GL30_MENU_APP_COUNT, "Missing menu artwork");
+static int menu_sine(unsigned phase) {
+    unsigned i=phase&1023U;
+    int sample=menu_quarter_sine[i>512U?1024U-i:i];
+    return (phase&1024U)?-sample:sample;
+}
+
+static void scaled_sprite(const uint16_t *pixels,int src,int cx,int cy,int side,unsigned gain) {
+    int x=cx-side/2+offset_x,y=cy-side/2;
+    if(side==src && gain==32) {
+        OLED_BlitRGB565((int16_t)x,(int16_t)y,(uint16_t)side,(uint16_t)side,pixels);
+        return;
+    }
+    /* Reuse one index map for both axes. Only fractional positions need
+     * resampling. No heap allocation and no division in the pixel loop. */
+    uint8_t map[MENU_SPRITE_MAX];
+    uint16_t row[MENU_SPRITE_MAX];
+    int step=(src<<16)/side;
+    for(int i=0,pos=step/2;i<side;i++,pos+=step) map[i]=(uint8_t)(pos>>16);
+    for(int j=0;j<side;j++) {
+        const uint16_t *scan=pixels+map[j]*src;
+        if(gain==32) {
+            for(int i=0;i<side;i++) row[i]=scan[map[i]];
+        } else {
+            /* Multiply RGB565 channels in parallel, with a five-bit gain. */
+            for(int i=0;i<side;i++) {
+                uint32_t p=scan[map[i]];
+                p=(p|(p<<16))&0x07e0f81fU;
+                p=((p*gain)>>5)&0x07e0f81fU;
+                row[i]=(uint16_t)(p|(p>>16));
+            }
+        }
+        OLED_BlitRGB565((int16_t)x,(int16_t)(y+j),(uint16_t)side,1,row);
+    }
+}
+
+static void menu_sprite(int app,int cx,int cy,int side,unsigned gain) {
+    if(side<=0 || side>MENU_SPRITE_MAX) return;
+    unsigned level=0;
+    while(level+1U<sizeof(menu_sizes)/sizeof(menu_sizes[0]) && menu_sizes[level]<side) level++;
+    int src=menu_sizes[level];
+    const uint16_t *pixels=menu_atlas[app]+menu_offsets[level];
+    scaled_sprite(pixels,src,cx,cy,side,gain);
+}
+
+static void setting_sprite(int item,int cx,int cy,int side,unsigned gain) {
+    if(side<=0 || side>MENU_SPRITE_MAX) return;
+    unsigned level=0;
+    while(level+1U<sizeof(setting_sizes)/sizeof(setting_sizes[0]) && setting_sizes[level]<side) level++;
+    scaled_sprite(setting_atlas[item]+setting_offsets[level],setting_sizes[level],cx,cy,side,gain);
+}
+
 static void menu(const gl30_model *s) {
     uint64_t section_us=gl30_platform_time_us();
     render_profile=(gl30_render_profile){0};
-    /* Let the circular motion own the page. The old English header cost a
-     * surprisingly large fraction of every animation frame and competed with
-     * the icons for attention; the selected app name below is sufficient. */
-    /* Draw the orbit itself in perspective rather than as a face-on circle.
-     * Its 174 x 88 px ellipse also matches the icon centres, so the foreground
-     * naturally falls lower while the rear row rises toward the top. */
-    OLED_SetColor(rgb(0x182329),0);
-    OLED_DrawEllipse((int16_t)(233+offset_x),182,174,88);
-    /* An ellipse in perspective: back objects are smaller and drawn first. */
-    typedef struct { int id; float x,y,scale,depth; } item;
-    item items[GL30_MENU_APP_COUNT];
-#if GL30_WRAP_MENU_PHASE
-    /* Keep carousel phase bounded so libm range reduction stays cheap. */
-    float menu_phase=s->menu_visual;
-    int32_t revolutions=(int32_t)(menu_phase/(float)GL30_MENU_APP_COUNT);
-    menu_phase-=(float)revolutions*(float)GL30_MENU_APP_COUNT;
-    if(menu_phase>GL30_MENU_APP_COUNT/2.0f) menu_phase-=GL30_MENU_APP_COUNT;
-    else if(menu_phase< -GL30_MENU_APP_COUNT/2.0f) menu_phase+=GL30_MENU_APP_COUNT;
-#else
-    float menu_phase=s->menu_visual;
-#endif
-    /* Eight independent sin/cos pairs cost several milliseconds on ESP32-S3.
-     * Evaluate the fractional phase once, then rotate by the fixed 45 degree
-     * menu step.  Error accumulation over only eight items is negligible. */
-    const float step_sin=0.70710678118f,step_cos=0.70710678118f;
-    float phase=-menu_phase*0.78539816339f;
-    float item_sin=sinf(phase),item_cos=cosf(phase);
-    for(int i=0;i<GL30_MENU_APP_COUNT;i++) {
-        float z=(item_cos+1.0f)*0.5f;
-        float z2=z*z,z4=z2*z2;
-        float scale=0.58f+0.50f*z+1.04f*z4;
-        items[i]=(item){i,233+174*item_sin,182+88*item_cos,scale,z};
-        float next_sin=item_sin*step_cos+item_cos*step_sin;
-        float next_cos=item_cos*step_cos-item_sin*step_sin;
-        item_sin=next_sin; item_cos=next_cos;
+    typedef struct { int x,y,d; } placement;
+    placement slots[GL30_MENU_APP_COUNT];
+    unsigned phase=(unsigned)lroundf(s->menu_visual*256.0f)&2047U;
+    for(unsigned i=0;i<GL30_MENU_APP_COUNT;i++) {
+        unsigned p=i*256U-phase;
+        int sn=menu_sine(p),cs=menu_sine(p+512U);
+        int z=(cs+16384)/2; /* 0..1 in Q14 */
+        int z2=(z*z+8192)>>14,z4=(z2*z2+8192)>>14;
+        int r=25+((11*z+18*((z4*z+8192)>>14)+8192)>>14);
+        slots[i]=(placement){233+((166*sn+8192)>>14),216+((141*cs+8192)>>14),2*r};
     }
-    for(int i=0;i<GL30_MENU_APP_COUNT-1;i++) for(int j=i+1;j<GL30_MENU_APP_COUNT;j++) if(items[i].depth>items[j].depth) { item t=items[i]; items[i]=items[j]; items[j]=t; }
     render_profile.menu_layout_us=(uint32_t)(gl30_platform_time_us()-section_us);
-    for(int i=0;i<GL30_MENU_APP_COUNT;i++) {
-        item p=items[i];
-        section_us=gl30_platform_time_us();
-        /* The orbit passes behind the symbols, not through their interiors. */
-        raster_disc(p.x,p.y,23.5f*p.scale*1.45f,0);
-        render_profile.menu_disc_us+=(uint32_t)(gl30_platform_time_us()-section_us);
-        section_us=gl30_platform_time_us();
-        render_profile.menu_ring_us+=(uint32_t)(gl30_platform_time_us()-section_us);
-        section_us=gl30_platform_time_us();
-        menu_icon_flat(p.id,p.x,p.y,p.scale*1.45f,p.depth);
-        render_profile.menu_icon_us+=(uint32_t)(gl30_platform_time_us()-section_us);
-    }
     section_us=gl30_platform_time_us();
-    if(menu_render_mode<=1U) centered_fit(382,app_name(s,s->menu_index),gl30_font_title,gl30_font_body,330,WHITE);
-    circle(233,356,2.5f,BLUE);
+    /* The black corners never cover a neighbour, even mid-detent. */
+    for(int i=0;i<GL30_MENU_APP_COUNT;i++)
+        menu_sprite(i,slots[i].x,slots[i].y,slots[i].d,32);
+    render_profile.menu_icon_us=(uint32_t)(gl30_platform_time_us()-section_us);
+    section_us=gl30_platform_time_us();
+    centered_fit(181,app_name(s,s->menu_index),gl30_font_title,gl30_font_body,190,WHITE);
+    float x=176.0f;
+    for(int i=0;i<GL30_MENU_APP_COUNT;i++) {
+        if(i==s->menu_index) {
+            line(x,244,x+16,244,6,BLUE);
+            x+=16;
+        } else circle(x,244,3,0x4b5862);
+        x+=14;
+    }
     render_profile.menu_label_us=(uint32_t)(gl30_platform_time_us()-section_us);
 }
-static void value_rings(const gl30_model *s) {
-    float turns=gl30_model_angle(s)/360;
-    int count=s->app==GL30_VOLUME?1:6;
-    for(int i=0;i<count;i++) {
-        float radius=216-i*7.5f;
-        arc(233,233,radius,0,360,2,dim(colors[i],0.09f));
-        float fill=bound(turns-i,0,1);
-        if(fill>0) arc(233,233,radius,0,fill*360,3.5f,colors[i]);
+
+
+static void value_dial(float start,float sweep,int divisions,int major_every,
+                       float fraction,uint32_t accent) {
+    const float radius=193.0f;
+    dial_ticks(start,sweep,divisions,major_every,0x677883,TRACK);
+    arc(233,233,radius,start,sweep,2,TRACK);
+    float filled=sweep*bound(fraction,0,1);
+    if(filled>0.0f) {
+        arc(233,233,radius,start,filled,5,accent);
+        float angle=(start+filled)*0.01745329252f;
+        circle(233+radius*sinf(angle),233-radius*cosf(angle),4.5f,accent);
     }
-    int index=(int)ceilf(turns)-1; if(index<0) index=0; if(index>5) index=5;
-    float a=fmodf(turns,1)*6.2831853f,r=216-index*7.5f;
-    circle(233+r*sinf(a),233-r*cosf(a),4.5f,BLUE);
 }
 static void timer(const gl30_model *s) {
-    char t[32]; value_rings(s);
-    centered(104,tr(s,"TIMER","计时器"),gl30_font_body,MUTED);
-    icon(GL30_TIMER,233,170,1.04f,colors[0]);
+    char t[32];
+    uint32_t remainder=s->remaining_ms%3600000U;
+    float turn=s->remaining_ms && !remainder?1.0f:remainder/3600000.0f;
+    uint32_t accent=app_colors[GL30_TIMER];
+    value_dial(0,360,60,5,turn,s->phase==GL30_PAUSED?dim(accent,0.66f):accent);
+    centered(82,tr(s,"TIMER","计时器"),gl30_font_body,MUTED);
+    icon(GL30_TIMER,233,158,1.12f,accent);
     gl30_format_time(s->remaining_ms,true,t,sizeof(t));
-    centered(214,t,gl30_font_digits,WHITE);
-    const char *label=s->phase==GL30_RUNNING?tr(s,"Running","运行中"):s->phase==GL30_PAUSED?tr(s,"Paused","暂停"):s->phase==GL30_DONE?tr(s,"Done","计时结束"):tr(s,"Ready","准备");
-    centered(305,label,gl30_font_body,s->phase==GL30_DONE?BLUE:MUTED);
+    centered(202,t,gl30_font_digits,WHITE);
+    const char *label=s->phase==GL30_RUNNING?tr(s,"Running","运行中"):
+        s->phase==GL30_PAUSED?tr(s,"Paused","暂停"):
+        s->phase==GL30_DONE?tr(s,"Done","计时结束"):
+        s->remaining_ms?tr(s,"Press to start","单击开始"):tr(s,"Rotate to set","旋转设置");
+    centered(300,label,gl30_font_body,s->phase==GL30_DONE?BLUE:s->phase==GL30_RUNNING?accent:MUTED);
 }
 static void volume(const gl30_model *s) {
-    char buf[16]; value_rings(s);
-    centered(104,tr(s,"VOLUME","音量"),gl30_font_body,MUTED);
-    icon(GL30_VOLUME,233,178,1.4f,s->muted?MUTED:app_colors[GL30_VOLUME]);
-    snprintf(buf,sizeof(buf),"%d%%",s->volume); centered(248,buf,gl30_font_digits,WHITE);
-    centered(338,s->muted?tr(s,"Muted","静音"):tr(s,"On","开启"),gl30_font_body,s->muted?MUTED:BLUE);
+    char buf[16];
+    uint32_t accent=s->muted?0x627480:BLUE;
+    value_dial(225,270,20,5,s->volume/100.0f,accent);
+    centered(82,tr(s,"VOLUME","音量"),gl30_font_body,MUTED);
+    icon(GL30_VOLUME,233,159,1.36f,accent);
+    if(s->muted) line(207,181,260,137,3.5f,WHITE);
+    snprintf(buf,sizeof(buf),"%d%%",s->volume);
+    centered(202,buf,gl30_font_digits,WHITE);
+    centered(300,s->muted?tr(s,"Muted","静音"):tr(s,"Press to mute","单击静音"),
+             gl30_font_body,s->muted?WHITE:MUTED);
 }
 static void stopwatch(const gl30_model *s) {
-    char buf[40]; centered(72,tr(s,"STOPWATCH","秒表"),gl30_font_body,MUTED);
-    arc(233,233,210,0,360,2,0x1c2428);
-    arc(233,233,210,0,(s->stopwatch_ms%60000)*0.006f,4,colors[2]);
-    icon(GL30_STOPWATCH,233,158,1.16f,colors[2]);
-    gl30_format_time(s->stopwatch_ms,false,buf,sizeof(buf)); centered(224,buf,gl30_font_digits,WHITE);
-    if(s->stopwatch_show_centis) { snprintf(buf,sizeof(buf),".%02u",(unsigned)(s->stopwatch_ms/10%100)); centered(296,buf,gl30_font_title,colors[2]); }
-    centered(356,s->stopwatch_running?tr(s,"Running","运行中"):tr(s,"Paused","暂停"),gl30_font_body,s->stopwatch_running?colors[2]:MUTED);
+    char buf[40];
+    uint32_t accent=app_colors[GL30_STOPWATCH];
+    uint32_t progress=(uint32_t)(s->stopwatch_ms%60000U);
+    value_dial(0,360,60,5,progress/60000.0f,accent);
+    centered(82,tr(s,"STOPWATCH","秒表"),gl30_font_body,MUTED);
+    icon(GL30_STOPWATCH,233,157,1.16f,accent);
+    gl30_format_time(s->stopwatch_ms,false,buf,sizeof(buf));
+    centered_fit(202,buf,gl30_font_digits,gl30_font_body,370,WHITE);
+    int status_y=300;
+    if(s->stopwatch_show_centis) {
+        snprintf(buf,sizeof(buf),".%02u",(unsigned)(s->stopwatch_ms/10%100));
+        centered(276,buf,gl30_font_title,accent);
+        status_y=332;
+    }
+    centered(status_y,s->stopwatch_running?tr(s,"Running","运行中"):
+             s->stopwatch_ms?tr(s,"Paused","暂停"):tr(s,"Press to start","单击开始"),
+             gl30_font_body,s->stopwatch_running?accent:MUTED);
 }
 static void lighting(const gl30_model *s) {
-    centered(42,tr(s,"Lighting","灯效"),gl30_font_title,WHITE);
     float phase=(s->now_ms%4000)*6.2831853f/4000;
-    uint32_t c=dim(colors[s->light_color],s->light_brightness/100.0f*(s->light_effect==2?0.25f+0.375f*(1-cosf(phase)):1));
-    float start=s->light_effect==3?fmodf(s->now_ms/30.0f,360):0;
-    arc(233,150,42,0,360,8,0x161e22);
-    arc(233,150,42,start,s->light_effect==3?90.0f:360.0f,8,c);
-    circle(233+42*sinf(start*0.01745329252f),150-42*cosf(start*0.01745329252f),4,s->light_brightness?BLUE:0x161e22);
+    uint32_t tint=colors[s->light_color];
+    uint32_t c=dim(tint,s->light_brightness/100.0f*(s->light_effect==2?0.25f+0.375f*(1-cosf(phase)):1));
+    /* Follow the same 3-second lap and trailing quarter as the ring LEDs. */
+    float head=s->light_effect==3?(s->now_ms%3000)*0.12f:
+               s->light_effect==0?gl30_model_angle(s):0;
+    arc(233,118,63,0,360,9,0x202d37);
+    if(s->light_effect && s->light_brightness) arc(233,118,63,head-90,s->light_effect==3?90.0f:360.0f,9,c);
+    if(s->light_brightness) circle(233+63*sinf(head*0.01745329252f),118-63*cosf(head*0.01745329252f),5,BLUE);
+    centered(101,tr(s,"Lighting","灯效"),gl30_font_body,WHITE);
     char brightness[16]; snprintf(brightness,sizeof(brightness),"%d%%",s->light_brightness);
     const char *values[]={effect_name(s,s->light_effect),color_name(s,s->light_color),brightness};
     const char *fields_en[]={"Effect","Color","Level"};
     const char *fields_zh[]={"效果","颜色","亮度"};
     const char **fields=is_zh(s)?fields_zh:fields_en;
     for(int i=0;i<3;i++) {
-        int y=220+i*68;
-        settings_card(y,fields[i],values[i],s->light_field==i,s->light_editing?colors[2]:BLUE);
+        int y=230+i*62;
+        bool active=i==s->light_field;
+        uint32_t ink=active?(s->light_editing?0x76f4c2:BLUE):MUTED;
+        if(active) arc(233,233,214,270-(y-233)*0.28f-5,10,4,ink);
+        if(i==0) {
+            for(int k=-2;k<=2;k++) {
+                int h=3+(2-abs(k))*5;
+                line(103+6*k,y-h,103+6*k,y+h,3,ink);
+            }
+        } else if(i==1) {
+            circle(97,y+5,8,0xff8471);
+            circle(110,y+5,8,0x56dda4);
+            circle(103,y-6,8,0x749cff);
+        } else {
+            circle(103,y,7,ink);
+            for(int k=0;k<8;k++)
+                line(103+11*oct_sin[k],y+11*oct_cos[k],103+15*oct_sin[k],y+15*oct_cos[k],2,ink);
+        }
+        text(136,y-16,fields[i],gl30_font_body,active?WHITE:MUTED);
+        int w=gl30_type_width(GL30_TYPE_BODY,values[i]);
+        text(360-w,y-16,values[i],gl30_font_body,i==1?tint:ink);
+        if(active && s->light_editing) line(360-w,y+23,360,y+23,3,ink);
     }
 }
+static void alarm_page(const gl30_model *s) {
+    uint32_t accent=app_colors[GL30_ALARM];
+    uint32_t selected=s->alarm_editing?0x76f4c2:accent;
+    int local_minute=gl30_model_alarm_minute(s);
+    char hour[16],minute[16];
+    snprintf(hour,sizeof(hour),"%02d",local_minute/60);
+    snprintf(minute,sizeof(minute),"%02d",local_minute%60);
+    centered(52,app_name(s,GL30_ALARM),gl30_font_title,WHITE);
+    centered(99,s->epoch_seconds?tr(s,"Beijing time","本地时间"):tr(s,"Clock unset","待校时"),gl30_font_small,MUTED);
+    icon(GL30_ALARM,233,158,1.32f,accent);
+    const int hour_x=176,minute_x=290;
+    centered_at(hour_x,199,hour,gl30_font_digits,s->alarm_field==GL30_ALARM_HOUR?selected:WHITE);
+    centered(199,":",gl30_font_digits,MUTED);
+    centered_at(minute_x,199,minute,gl30_font_digits,s->alarm_field==GL30_ALARM_MINUTE?selected:WHITE);
+    if(s->alarm_field!=GL30_ALARM_SWITCH) {
+        int x=s->alarm_field==GL30_ALARM_HOUR?hour_x:minute_x;
+        line(x-32,276,x+32,276,4,selected);
+    }
+    const char *status=s->alarm_enabled?tr(s,"Reminder on","提醒开启"):tr(s,"Reminder off","提醒关闭");
+    badge(302,status,s->alarm_field==GL30_ALARM_SWITCH?accent:s->alarm_enabled?WHITE:MUTED);
+    const char *hint=s->alarm_editing?tr(s,"Rotate · Press to confirm","旋转设置 · 单击确认"):
+        s->alarm_field==GL30_ALARM_SWITCH?
+        (s->alarm_enabled?tr(s,"Rotate · Press to turn off","旋转选择 · 单击关闭"):
+                          tr(s,"Rotate · Press to turn on","旋转选择 · 单击开启")):
+        tr(s,"Rotate · Press to edit","旋转选择 · 单击编辑");
+    centered(378,hint,gl30_font_small,MUTED);
+}
+static void alarm_alert(const gl30_model *s) {
+    uint32_t accent=app_colors[GL30_ALARM];
+    OLED_SetColor(rgb(0x2c1b12),0);
+    OLED_DrawBox(offset_x,0,466,466);
+    arc(233,233,207,0,360,7,0x89502c);
+    circle(233,140,58,0x4b2b18);
+    icon(GL30_ALARM,233,140,2.12f,accent);
+    centered(207,app_name(s,GL30_ALARM),gl30_font_title,accent);
+    int local_minute=gl30_model_alarm_minute(s);
+    char value[20];
+    snprintf(value,sizeof(value),"%02d:%02d",local_minute/60,local_minute%60);
+    centered(250,value,gl30_font_digits,WHITE);
+    badge(339,tr(s,"Press to dismiss","按下确认"),accent);
+}
 static void weather(const gl30_model *s) {
-    photo();
-    centered_fit(52,tr(s,"Weather","天气"),gl30_font_title,gl30_font_body,320,WHITE);
-    icon(GL30_WEATHER,233,154,1.35f,0xffd47c);
-    char temp[16]; snprintf(temp,sizeof(temp),"%d°",s->weather_fahrenheit?64:18);
-    centered(230,temp,gl30_font_digits,WHITE);
-    centered_fit(312,tr(s,"Sunny · Breeze","晴 · 微风"),gl30_font_title,gl30_font_body,340,WHITE);
-    centered_fit(366,tr(s,"DEMO · 42%","示例 · 湿度42%"),gl30_font_body,NULL,320,0xdce5ed);
+    centered(68,tr(s,"Weather","天气"),gl30_font_title,WHITE);
+    icon(GL30_WEATHER,233,156,1.50f,app_colors[GL30_WEATHER]);
+    char temperature[16]="--";
+    char humidity[32];
+    if(s->weather_valid) {
+        int value=s->weather_temp_tenths_c;
+        if(s->weather_fahrenheit) {
+            int scaled=value*9;
+            value=(scaled+(scaled<0?-2:2))/5+320;
+        }
+        int magnitude=abs(value);
+        snprintf(temperature,sizeof(temperature),"%s%d.%d",value<0?"-":"",magnitude/10,magnitude%10);
+        snprintf(humidity,sizeof(humidity),tr(s,"Humidity %d%%","湿度 %d%%"),s->weather_humidity);
+    }
+    centered(202,temperature,gl30_font_digits,WHITE);
+    centered(275,s->weather_fahrenheit?"°F":"°C",gl30_font_body,MUTED);
+    centered(337,s->weather_valid?humidity:tr(s,"No weather data","天气待接入"),gl30_font_body,MUTED);
 }
 static void calendar(const gl30_model *s) {
     struct tm date; get_date(s,&date); char buf[40];
@@ -1099,43 +1275,115 @@ static void calendar(const gl30_model *s) {
         int y=183+row*39;
         int cx=x0+col*dx;
         if(day==date.tm_mday) {
-            circle((float)cx,(float)(y+12),16.0f,dim(app_colors[GL30_CALENDAR],0.82f));
-            calendar_day_at(cx,y,day,WHITE);
+            uint32_t accent=app_colors[GL30_CALENDAR];
+            circle((float)cx,(float)(y+12),16.0f,dim(accent,0.18f));
+            arc((float)cx,(float)(y+12),16.0f,0,360,1.5f,accent);
+            calendar_day_at(cx,y,day,accent);
         } else {
             calendar_day_at(cx,y,day,0xc5ccd1);
         }
     }
 }
+/* Five icons follow the left edge. Wrap the integer phase before mapping it
+ * onto the arc. The farthest icon vanishes at the seam, even on reversal. */
+static void setting_wheel(const gl30_model *s,bool functions,uint32_t accent) {
+    int count=functions?GL30_FUNCTION_COUNT:GL30_SETTINGS_COUNT;
+    int selected=functions?gl30_setting_app_index(s->settings_function):s->settings_item;
+    for(int i=0;i<count;i++) {
+        int q=(i-selected)*256+s->settings_slide_q8;
+        while(q< -128*count) q+=256*count;
+        while(q>  128*count) q-=256*count;
+        if(abs(q)>=640) continue;
+        float d=q/256.0f,a=fabsf(d),u=d*d;
+        int x=83+(int)lroundf(24*u),y=222+(int)lroundf(d*(106-6*u));
+        int side=(int)lroundf(a<1?108-46*a:(a<2?82-20*a:84*(2.5f-a)));
+        unsigned gain=(unsigned)lroundf(a<2?32-8*a:32*(2.5f-a));
+        if(functions) menu_sprite(gl30_setting_app_at(i),x,y,side,gain);
+        else setting_sprite(i,x,y,side,gain);
+    }
+    if(abs(s->settings_slide_q8)<64)
+        arc(83,222,59,0,360,2,dim(accent,1.0f-abs(s->settings_slide_q8)/64.0f));
+    /* The thin register stays attached to the selected stop, not the icons. */
+    for(int i=0;i<count;i++) {
+        float mid=90.0f+(i-count/2)*(count==5?14.0f:11.0f);
+        float h=(i==selected)?4.7f:2.7f;
+        arc(233,233,216,mid-h,2*h,i==selected?5:3,i==selected?accent:0x303943);
+    }
+}
+static void setting_meter(float y,int percent,uint32_t color) {
+    float x=211+1.52f*percent;
+    line(211,y,363,y,7,TRACK);
+    if(percent) line(211,y,x,y,7,color);
+    circle(x,y,6,WHITE);
+}
+static void setting_heading(const gl30_model *s,bool functions,const char *title) {
+    const char *group=functions?tr(s,"Functions","功能设置"):tr(s,"Settings","系统设置");
+    centered_at(287,110,group,gl30_font_small,MUTED);
+    centered_at(287,161,title,gl30_font_title,WHITE);
+}
 static void settings_root(const gl30_model *s) {
     static const char *labels_en[]={"Display","Lighting","Language","Guide","Functions"};
     static const char *labels_zh[]={"显示","灯效","语言","教程","功能"};
-    static const uint32_t accents[]={0x74c8ff,0xffcf66,0x83dce8,0x97dda1,0xcaa8ff};
-    const char **labels=is_zh(s)?labels_zh:labels_en;
-    centered_fit(48,tr(s,"Settings","系统设置"),gl30_font_title,gl30_font_body,300,WHITE);
-    /* Three visible rows follow the rotary selection. All five choices remain
-     * reachable without putting the bottom card outside the circular glass. */
-    for(int row=0;row<3;row++) {
-        int item=(s->settings_item+row+4)%5;
-        centered(138+row*86,labels[item],row==1?gl30_font_title:gl30_font_body,
-                 row==1?WHITE:dim(MUTED,0.72f));
-        if(row==1) circle(114,242,3.0f,accents[item]);
+    static const uint32_t accents[]={0xffb45a,0xe2aaff,0x70caff,0x5de5b1,0xbba1ff};
+    int item=s->settings_item;
+    uint32_t ink=accents[item];
+    setting_wheel(s,false,ink);
+    setting_heading(s,false,is_zh(s)?labels_zh[item]:labels_en[item]);
+    char value[20];
+    switch(item) {
+    case 0:
+        snprintf(value,sizeof(value),"%d%%",s->screen_brightness);
+        centered_at(287,216,value,gl30_font_digits,ink);
+        setting_meter(315,s->screen_brightness,ink);
+        break;
+    case 1:
+        centered_at(287,231,effect_name(s,s->light_effect),gl30_font_body,colors[s->light_color]);
+        for(int i=0;i<6;i++) {
+            int x=212+30*i;
+            circle(x,307,9,colors[i]);
+            if(s->light_color==i) arc(x,307,13,0,360,2,WHITE);
+        }
+        break;
+    case 2:
+        centered_at(287,230,tr(s,"English","中文"),gl30_font_title,ink);
+        line(250,307,275,307,5,is_zh(s)?TRACK:ink);
+        line(299,307,324,307,5,is_zh(s)?ink:TRACK);
+        break;
+    case 3:
+        centered_at(287,231,tr(s,"Rotate / press","旋转 / 单击"),gl30_font_body,ink);
+        arc(225,308,12,45,268,3,ink);
+        line(234,299,234,307,2,ink);
+        line(234,299,241,299,2,ink);
+        circle(267,308,6,ink);
+        circle(301,308,5,ink);
+        circle(315,308,5,ink);
+        circle(350,308,5,ink);
+        arc(350,308,12,0,270,3,ink);
+        break;
+    case 4:
+        centered_at(287,231,tr(s,"7 apps","应用 · 7"),gl30_font_body,ink);
+        for(int i=0;i<4;i++) menu_sprite(gl30_setting_app_at(i),215+48*i,310,38,32);
+        break;
     }
-    char position[20]; snprintf(position,sizeof(position),"%d / 5",s->settings_item+1);
-    centered(382,position,gl30_font_small,MUTED);
 }
 static void settings_display(const gl30_model *s) {
     char b[20]; snprintf(b,sizeof(b),"%d%%",s->screen_brightness);
-    centered_fit(44,tr(s,"Display","显示与亮度"),gl30_font_title,gl30_font_body,320,WHITE);
-    centered(168,b,gl30_font_digits,WHITE);
-    OLED_SetColor(rgb(0x17242d),0); OLED_DrawRBox((int16_t)(93+offset_x),292,280,24,12);
-    int fill=(int)(280*s->screen_brightness/100.0f);
-    OLED_SetColor(rgb(BLUE),0); OLED_DrawRBox((int16_t)(93+offset_x),292,(uint16_t)fill,24,12);
+    value_dial(225,270,20,5,s->screen_brightness/100.0f,0xffb45a);
+    setting_sprite(0,233,141,108,32);
+    centered(213,b,gl30_font_digits,WHITE);
+    centered(310,tr(s,"Brightness","屏幕亮度"),gl30_font_body,0xffb45a);
 }
 static void settings_language(const gl30_model *s) {
-    centered_fit(44,tr(s,"Language","语言"),gl30_font_title,gl30_font_body,320,WHITE);
-    settings_card(160,"English",NULL,s->language==GL30_LANGUAGE_ENGLISH,0x83dce8);
-    settings_card(230,"中文",NULL,s->language==GL30_LANGUAGE_CHINESE,0x83dce8);
-    centered_fit(330,tr(s,"ROTATE · BACK","旋转选择 · 返回"),gl30_font_body,NULL,320,MUTED);
+    setting_sprite(2,233,94,108,32);
+    centered(163,tr(s,"Language","语言"),gl30_font_title,WHITE);
+    for(int i=0;i<2;i++) {
+        int y=239+66*i;
+        bool selected=i==(int)s->language;
+        text(137,y,i?"中文":"English",gl30_font_body,selected?WHITE:MUTED);
+        arc(326,y+16,13,0,360,2,selected?0x70caff:TRACK);
+        if(selected) circle(326,y+16,8,0x70caff);
+    }
+    centered(375,tr(s,"Rotate to select","旋转选择"),gl30_font_small,MUTED);
 }
 static void settings_help(const gl30_model *s) {
     static const char *title_en[]={"Rotate","Press","Double press","Long press"};
@@ -1144,10 +1392,37 @@ static void settings_help(const gl30_model *s) {
     static const char *desc_zh[]={"选择 / 调整","确认 / 暂停","返回","当前功能设置"};
     const char **title=is_zh(s)?title_zh:title_en;
     const char **desc=is_zh(s)?desc_zh:desc_en;
-    centered_fit(44,tr(s,"Controls","操作教程"),gl30_font_title,gl30_font_body,320,WHITE);
-    centered_fit(168,title[s->settings_item],gl30_font_title,gl30_font_body,320,BLUE);
-    centered_fit(252,desc[s->settings_item],gl30_font_body,NULL,340,WHITE);
-    for(int i=0;i<4;i++) circle(191.0f+i*28.0f,366.0f,4.5f,i==s->settings_item?BLUE:0x263038);
+    int item=s->settings_item;
+    uint32_t ink=0x64e7bc;
+    centered(47,tr(s,"Controls","操作教程"),gl30_font_body,MUTED);
+    circle(233,172,72,0x092822);
+    if(item==0) {
+        arc(233,172,48,43,273,5,ink);
+        line(268,137,268,155,5,ink);
+        line(268,137,285,138,5,ink);
+        arc(233,172,29,0,360,3,0x35857b);
+        line(233,171,245,157,5,WHITE);
+        circle(233,172,4,WHITE);
+    } else {
+        /* Contact point and feedback rings. The held gesture fills an arc. */
+        int n=item==2?2:1;
+        for(int i=0;i<n;i++) {
+            float x=233+(i*2+1-n)*29;
+            arc(x,172,n==2?24:34,0,360,3,ink);
+            circle(x,172,n==2?13:19,WHITE);
+        }
+        if(item==3) {
+            arc(233,172,50,0,360,6,0x214943);
+            arc(233,172,50,0,267,6,ink);
+        }
+    }
+    centered(261,title[item],gl30_font_title,WHITE);
+    centered(317,desc[item],gl30_font_body,ink);
+    for(int i=0;i<4;i++) {
+        int x=185+i*32;
+        if(i==item) line(x-6,387,x+6,387,7,ink);
+        else circle(x,387,3.5f,0x45515a);
+    }
 }
 static void settings_function(const gl30_model *s) {
     char value[48]={0}; const char *label=tr(s,"Setting","设置");
@@ -1157,17 +1432,38 @@ static void settings_function(const gl30_model *s) {
     case GL30_STOPWATCH: label=tr(s,"1/100 s","百分秒"); snprintf(value,sizeof(value),"%s",s->stopwatch_show_centis?tr(s,"On","开启"):tr(s,"Off","关闭")); break;
     case GL30_ALARM: label=tr(s,"Reminder","提醒"); snprintf(value,sizeof(value),"%s",s->alarm_enabled?tr(s,"On","开启"):tr(s,"Off","关闭")); break;
     case GL30_WEATHER: label=tr(s,"Units","单位"); snprintf(value,sizeof(value),"%s",is_zh(s)?(s->weather_fahrenheit?"华氏":"摄氏"):(s->weather_fahrenheit?"°F":"°C")); break;
-    case GL30_FEEL: {
-        static const char *feel_en[]={"Soft","Standard","Crisp"};
-        static const char *feel_zh[]={"轻柔","标准","清晰"};
-        label=tr(s,"Profile","手感"); snprintf(value,sizeof(value),"%s",is_zh(s)?feel_zh[s->feel_profile]:feel_en[s->feel_profile]); break;
-    }
+    case GL30_FEEL: label=tr(s,"Profile","手感"); snprintf(value,sizeof(value),"%s",feel_name(s)); break;
     case GL30_CALENDAR: label=tr(s,"Week","周起始"); snprintf(value,sizeof(value),"%s",s->calendar_monday_first?tr(s,"Monday","周一"):tr(s,"Sunday","周日")); break;
     default: break;
     }
-    centered_fit(44,tr(s,"Functions","功能设置"),gl30_font_title,gl30_font_body,320,WHITE);
-    centered_fit(126,app_name(s,s->settings_function),gl30_font_title,gl30_font_body,320,app_colors[s->settings_function]);
-    settings_card(246,label,value,true,s->settings_editing?colors[2]:BLUE);
+    int app=s->settings_function;
+    uint32_t ink=s->settings_editing?0x76f4c2:app_colors[app];
+    setting_wheel(s,true,ink);
+    setting_heading(s,true,app_name(s,app));
+    centered_at(287,218,label,gl30_font_small,MUTED);
+    centered_at(287,254,value,gl30_font_title,ink);
+    if(s->settings_editing) {
+        int h=gl30_type_width(GL30_TYPE_TITLE,value)/2+25;
+        for(int i=-1;i<=1;i+=2) {
+            line(287+i*h,274,287+i*(h-8),265,3,ink);
+            line(287+i*h,274,287+i*(h-8),283,3,ink);
+        }
+    }
+    if(app==GL30_STOPWATCH || app==GL30_ALARM) {
+        bool on=app==GL30_ALARM?s->alarm_enabled:s->stopwatch_show_centis;
+        line(272,330,302,330,29,on?0x26be85:0x3c4851);
+        circle(on?302:272,330,11,WHITE);
+    } else {
+        int steps=app==GL30_VOLUME?s->volume_step_percent:s->timer_step_minutes;
+        int count=(app==GL30_WEATHER || app==GL30_CALENDAR)?2:3;
+        int pos=app==GL30_WEATHER?s->weather_fahrenheit:
+                app==GL30_CALENDAR?s->calendar_monday_first:
+                app==GL30_FEEL?s->feel_profile:(steps==1?0:steps==5?1:2);
+        for(int i=0;i<count;i++) {
+            float x=287+46*i-23*(count-1);
+            line(x-16,330,x+16,330,6,pos==i?ink:TRACK);
+        }
+    }
 }
 static void settings(const gl30_model *s) {
     if(s->settings_page==GL30_SETTINGS_ROOT) settings_root(s);
@@ -1177,20 +1473,18 @@ static void settings(const gl30_model *s) {
     else if(s->settings_page==GL30_SETTINGS_HELP) settings_help(s);
     else settings_function(s);
 }
-static void utility(const gl30_model *s) {
-    if(s->app==GL30_SETTINGS) { settings(s); return; }
-    centered_fit(58,app_name(s,s->app),gl30_font_title,gl30_font_body,330,WHITE);
+static void feel(const gl30_model *s) {
+    uint32_t accent=app_colors[GL30_FEEL];
+    centered_fit(58,app_name(s,GL30_FEEL),gl30_font_title,gl30_font_body,330,WHITE);
     arc(233,235,198,0,360,2,0x172127);
-    circle(233,174,58,dim(app_colors[s->app],0.055f));
-    if(s->app==GL30_FEEL) menu_icon_flat(GL30_FEEL,233,174,2.05f,1.0f);
-    else icon(s->app,233,174,1.72f,app_colors[s->app]);
-    if(s->app==GL30_ALARM) centered_fit(290,s->alarm_enabled?tr(s,"On","开启"):tr(s,"Off","关闭"),gl30_font_title,gl30_font_body,300,s->alarm_enabled?BLUE:MUTED);
-    else {
-        static const char *feel_en[]={"Soft","Standard","Crisp"};
-        static const char *feel_zh[]={"轻柔","标准","清晰"};
-        centered_fit(290,is_zh(s)?feel_zh[s->feel_profile]:feel_en[s->feel_profile],gl30_font_title,gl30_font_body,300,BLUE);
+    circle(233,174,58,dim(accent,0.08f));
+    menu_icon_flat(GL30_FEEL,233,174,2.05f,1.0f);
+    centered_fit(262,feel_name(s),gl30_font_title,gl30_font_body,300,accent);
+    for(int i=0;i<3;i++) {
+        float x=233.0f+(float)(i-1)*46.0f;
+        line(x-16,324,x+16,324,6,s->feel_profile==i?accent:TRACK);
     }
-    centered_fit(350,tr(s,"Not connected","待接入"),gl30_font_body,NULL,320,MUTED);
+    centered(356,tr(s,"Rotate to select","旋转选择"),gl30_font_small,MUTED);
 }
 void gl30_draw_scene(const gl30_model *s,int16_t x_offset,int16_t clip_x,uint16_t clip_width) {
     offset_x=x_offset;
@@ -1198,20 +1492,31 @@ void gl30_draw_scene(const gl30_model *s,int16_t x_offset,int16_t clip_x,uint16_
     OLED_SetColor(rgb(WHITE),0); OLED_SetDrawMode(OLED_DRAW_SET);
     OLED_SetBackgroundMode(OLED_BG_TRANSPARENT);
     if(s->off) return;
+    if(s->alarm_ringing) {
+        alarm_alert(s);
+        OLED_SetColor(rgb(WHITE),0);
+        return;
+    }
     if(s->page==GL30_HOME) home(s);
     else if(s->page==GL30_MENU) menu(s);
     else switch(s->app) {
     case GL30_TIMER: timer(s); break;
     case GL30_VOLUME: volume(s); break;
     case GL30_STOPWATCH: stopwatch(s); break;
+    case GL30_ALARM: alarm_page(s); break;
     case GL30_WEATHER: weather(s); break;
+    case GL30_FEEL: feel(s); break;
+    case GL30_SETTINGS: settings(s); break;
     case GL30_CALENDAR: calendar(s); break;
     case GL30_LIGHTING: lighting(s); break;
-    default: utility(s); break;
     }
     if(s->endstop) badge(383,s->endstop<0?tr(s,"Minimum","已到下限"):tr(s,"Maximum","已到上限"),BLUE);
     if(s->fault) badge(383,"FAULT",0xff677b);
     /* Cached menu chrome is already blended into this physical buffer. */
     if(s->page!=GL30_MENU || menu_render_mode==0U) motor_status(s);
+    if(s->touch_feedback) {
+        arc(s->touch_feedback_x,s->touch_feedback_y,14,0,360,3,BLUE);
+        circle(s->touch_feedback_x,s->touch_feedback_y,3,WHITE);
+    }
     OLED_SetColor(rgb(WHITE),0);
 }

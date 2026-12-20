@@ -22,6 +22,9 @@
 #include "kk_ui_config.h"
 #include "gl30_display_trace.h"
 #include "gl30_settings_store.h"
+#ifdef ESP_PLATFORM
+#include "gl30_ring.h"
+#endif
 
 #define GL30_CONSOLE_LINE_SIZE 64U
 #define GL30_CONSOLE_READ_SIZE 32U
@@ -29,14 +32,14 @@
 #define GL30_TIME_MIN_UNIX 946684800ULL
 #define GL30_TIME_MAX_UNIX 4102444800ULL
 #define GL30_TARGET_FPS 60U
-#define GL30_PRESENT_PERIOD_US 16667ULL
+#define GL30_PRESENT_PERIOD_US ((1000000ULL+GL30_TARGET_FPS/2U)/GL30_TARGET_FPS)
 
 static const char *TAG = "gl30_app";
 typedef enum { INPUT_TOUCH, INPUT_CONSOLE, INPUT_LINE_OVERFLOW } input_kind;
 typedef struct {
     input_kind kind;
     uint32_t now_ms;
-    uint64_t arm_generation;
+    uint64_t arm_generation, stop_generation;
     gl30_menu_sample motor;
     union {
         struct { int16_t x, y; bool pressed, valid; } touch;
@@ -62,6 +65,8 @@ static uint8_t s_console_read[GL30_CONSOLE_READ_SIZE];
 static size_t s_console_line_length;
 static bool s_console_line_overflow;
 static uint64_t s_console_arm_generation;
+static int s_usb_volume;
+static bool s_usb_muted;
 static gl30_preferences s_observed_preferences,s_saved_preferences;
 static gl30_settings_load_result s_preferences_load;
 static uint64_t s_preferences_changed_us,s_preferences_attempt_us,s_preferences_token;
@@ -157,9 +162,10 @@ static input_stats input_snapshot(void)
     return result;
 }
 
-static void enqueue_input(const input_event *event)
+static bool enqueue_input(const input_event *event)
 {
-    if (xQueueSend(s_inputs, event, 0) != pdTRUE) {
+    bool queued=xQueueSend(s_inputs, event, 0)==pdTRUE;
+    if (!queued) {
         /* Lost input can include a stop or a press/release. Do not wait for
          * the UI consumer to notice the overflow before disarming. */
         gl30_motor_stop();
@@ -168,11 +174,31 @@ static void enqueue_input(const input_event *event)
         portEXIT_CRITICAL(&s_input_stats_lock);
     }
     xTaskNotifyGive(s_ui_task);
+    return queued;
 }
 static void frame_deadline(void *argument)
 {
     (void)argument;
     xTaskNotifyGive(s_ui_task);
+}
+
+/* A normal notification wait already lets IDLE0 run. An immediate
+ * notification does not. Keep the explicit watchdog yield for saturation
+ * and trace dumps, without sleeping a whole 10 ms tick during animation. */
+static void ui_wait_for_event(TickType_t ticks)
+{
+    uint64_t started = (uint64_t)esp_timer_get_time();
+    (void)ulTaskNotifyTake(pdTRUE, ticks);
+    uint64_t ended = (uint64_t)esp_timer_get_time();
+    if (ended - started >= 1000U) s_last_idle_yield_us = ended;
+}
+
+static void ui_yield_if_needed(bool trace_work)
+{
+    if (trace_work || (uint64_t)esp_timer_get_time() - s_last_idle_yield_us >= 100000U) {
+        vTaskDelay(1);
+        s_last_idle_yield_us = (uint64_t)esp_timer_get_time();
+    }
 }
 
 static bool parse_time(const char *line, uint64_t *unix_seconds)
@@ -193,6 +219,35 @@ static bool parse_time(const char *line, uint64_t *unix_seconds)
         return false;
     *unix_seconds = (uint64_t)value;
     return true;
+}
+static bool parse_usb_pair(const char *text,int first_min,int first_max,int second_max,
+                           int *first,int *second)
+{
+    if (*text!=' ' && *text!='\t') return false;
+    char *end;
+    errno=0;
+    long a=strtol(text,&end,10);
+    if (errno || end==text || a<first_min || a>first_max || (*end!=' ' && *end!='\t'))
+        return false;
+    const char *rest=end;
+    long b=strtol(rest,&end,10);
+    if (errno || end==rest || b<0 || b>second_max) return false;
+    while (*end==' ' || *end=='\t') ++end;
+    if (*end!='\0') return false;
+    *first=(int)a;
+    *second=(int)b;
+    return true;
+}
+static void update_usb_volume(bool report)
+{
+    const gl30_model *model=gl30_demo_state();
+    if (report && (model->volume!=s_usb_volume || model->muted!=s_usb_muted) &&
+        usb_serial_jtag_is_connected()) {
+        printf("GL30_VOLUME %d %d\n",model->volume,(int)model->muted);
+        fflush(stdout);
+    }
+    s_usb_volume=model->volume;
+    s_usb_muted=model->muted;
 }
 
 /* Runs on the UI task. The sampler never calls UI code or writes console logs. */
@@ -221,6 +276,9 @@ static void console_status(void)
            ",\"ui_p95_us\":%" PRIu32 ",\"ui_frames\":%" PRIu32
            ",\"menu_profile_us\":[%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 "]"
            ",\"motor_connected\":%s,\"motor_armed\":%s,\"motor_menu_valid\":%s"
+           ",\"motor_dial_mode\":%u,\"motor_dial_valid\":%s,\"motor_dial_position\":%" PRId32
+           ",\"motor_dial_nonce\":%" PRIu32
+           ",\"motor_gp1_configured\":%s,\"motor_gp1_fault\":%s"
            ",\"motor_state\":%u,\"motor_fault_bits\":%" PRIu32 ",\"motor_feedback_rx_us\":%" PRIu64
            ",\"motor_rx_fast\":%" PRIu32 ",\"motor_rx_haptic\":%" PRIu32
            ",\"motor_tx\":%" PRIu32 ",\"motor_rx_errors\":%" PRIu32
@@ -256,7 +314,11 @@ static void console_status(void)
            ui_metrics.p95_update_us, ui_metrics.frames,
            render_profile.menu_layout_us,render_profile.menu_disc_us,render_profile.menu_ring_us,
            render_profile.menu_icon_us,render_profile.menu_label_us,
-           motor.connected?"true":"false",motor.armed?"true":"false",motor.sample.valid?"true":"false",
+           motor.connected?"true":"false",motor.armed?"true":"false",
+           motor.sample.valid && motor.sample.mode==GL30_DIAL_MENU?"true":"false",
+           (unsigned)motor.sample.mode,motor.sample.valid?"true":"false",
+           motor.sample.position,motor.sample.session,
+           motor.gp1_configured?"true":"false",motor.gp1_fault?"true":"false",
            (unsigned)motor.feedback.state,motor.feedback.fault_bits,motor.feedback.received_us,
            motor.fast_frames,motor.haptic_frames,motor.tx_frames,motor.rx_errors,motor.tx_errors,motor.max_poll_us,
            motor.stop_generation,
@@ -286,6 +348,12 @@ static void console_handle_line(const char *line, uint32_t received_ms,
     uint64_t unix_seconds;
     if (strcmp(line, "STATUS") == 0) {
         console_status();
+#ifdef ESP_PLATFORM
+    } else if (strcmp(line,"RING ON")==0 || strcmp(line,"RING OFF")==0) {
+        if(!gl30_ring_enable(strcmp(line,"RING ON")==0))
+            ESP_LOGW(TAG,"GP2 ring initialization failed");
+        ESP_LOGI(TAG,"ring GP2 %s",gl30_ring_enabled()?"enabled":"disabled");
+#endif
     } else if (strcmp(line,"TRACE START")==0) {
         gl30_display_trace_start();
     } else if (strcmp(line,"TRACE STOP")==0) {
@@ -294,12 +362,23 @@ static void console_handle_line(const char *line, uint32_t received_ms,
         gl30_display_trace_dump();
     } else if (strcmp(line,"MOTOR ARM")==0) {
         if (!gl30_motor_arm(arm_generation))
-            ESP_LOGW(TAG, "MOTOR ARM discarded: a newer stop invalidated the command");
+            ESP_LOGW(TAG, "MOTOR ARM discarded: check control lease, display, GP1 and stop generation");
     } else if (strcmp(line,"MOTOR OFF")==0) {
         /* The sampler already stopped the motor before enqueueing this line.
          * Repeating it here would invalidate a genuinely newer ARM command. */
     } else if (strcmp(line, "BUTTON 0") == 0 || strcmp(line, "BUTTON 1") == 0) {
         gl30_demo_button(line[7] == '1', received_ms);
+    } else if (strncmp(line,"VOLUME",6)==0) {
+        int value,muted;
+        if (parse_usb_pair(line+6,0,100,1,&value,&muted)) {
+            gl30_demo_host_volume(value,muted!=0);
+            update_usb_volume(false);
+        } else ESP_LOGW(TAG,"VOLUME requires 0..100 and mute 0 or 1");
+    } else if (strncmp(line,"WEATHER",7)==0) {
+        int temperature,humidity;
+        if (parse_usb_pair(line+7,-800,700,100,&temperature,&humidity))
+            gl30_demo_host_weather(temperature,humidity,received_ms);
+        else ESP_LOGW(TAG,"WEATHER requires -800..700 tenths C and humidity 0..100");
     } else if (strncmp(line, "ROTATE ", 7) == 0) {
         char *end;
         errno = 0;
@@ -312,7 +391,7 @@ static void console_handle_line(const char *line, uint32_t received_ms,
         gl30_demo_set_clock(unix_seconds);
         ESP_LOGI(TAG, "clock set to %" PRIu64, unix_seconds);
     } else {
-        ESP_LOGW(TAG, "use STATUS, TIME <unix_seconds>, BUTTON 0/1, ROTATE <steps>, MOTOR ARM/OFF");
+        ESP_LOGW(TAG, "use STATUS, TIME, VOLUME, WEATHER, BUTTON 0/1, ROTATE, MOTOR ARM/OFF");
     }
 }
 
@@ -330,6 +409,7 @@ static void console_poll(void)
                     gl30_motor_stop();
                 gl30_motor_status motor;
                 gl30_motor_snapshot(&motor); event.motor=motor.sample;
+                event.stop_generation=motor.stop_generation;
                 event.arm_generation=strcmp(s_console_line,"MOTOR ARM")==0 ?
                     s_console_arm_generation : motor.stop_generation;
                 memcpy(event.value.line, s_console_line, s_console_line_length);
@@ -361,6 +441,7 @@ static void input_task(void *argument)
     (void)argument;
     TickType_t wake = xTaskGetTickCount();
     int64_t previous_us = 0;
+    bool touch_released=false;
     for (;;) {
         int64_t started_us = esp_timer_get_time();
         input_event event = {.kind = INPUT_TOUCH, .now_ms = (uint32_t)(started_us / 1000)};
@@ -369,8 +450,12 @@ static void input_task(void *argument)
                                                        &event.value.touch.pressed);
         gl30_motor_status motor;
         gl30_motor_snapshot(&motor); event.motor=motor.sample;
-        enqueue_input(&event);
+        event.stop_generation=motor.stop_generation;
+        bool press=touch_released && event.value.touch.valid && event.value.touch.pressed;
+        touch_released=event.value.touch.valid && !event.value.touch.pressed;
+        bool queued=enqueue_input(&event);
         console_poll();
+        if(queued && press) (void)gl30_motor_touch_click(&event.motor,event.stop_generation);
         portENTER_CRITICAL(&s_input_stats_lock);
         ++s_input_stats.samples;
         if (previous_us && started_us - previous_us > s_input_stats.max_poll_us)
@@ -408,9 +493,11 @@ void app_main(void)
     }
     if(s_preferences_load==GL30_SETTINGS_LOADED)
         (void)gl30_demo_apply_preferences(&restored);
-    if(!gl30_preferences_capture(gl30_demo_state(),&s_observed_preferences) || !gl30_motor_init()) {
-        ESP_LOGE(TAG,"preferences/motor initialization failed"); return;
+    update_usb_volume(false);
+    if(!gl30_preferences_capture(gl30_demo_state(),&s_observed_preferences)) {
+        ESP_LOGE(TAG,"preferences initialization failed"); return;
     }
+    if(!gl30_motor_init()) ESP_LOGW(TAG,"motor I/O initialization failed; continuing with local UI input");
     s_saved_preferences=s_observed_preferences;
     ESP_LOGI(TAG,"preferences boot load=%d, storage available=%d",
         s_preferences_load,gl30_settings_store_available());
@@ -427,7 +514,7 @@ void app_main(void)
         vQueueDelete(s_inputs);
         return;
     }
-    ESP_LOGI(TAG, "GL30 ready; input 100Hz; USB: STATUS, TIME, BUTTON 0/1, ROTATE -360..360");
+    ESP_LOGI(TAG, "GL30 ready; input 100Hz; USB: STATUS, TIME, BUTTON 0/1, ROTATE -360..360, MOTOR ARM/OFF");
     for (;;) {
         int64_t started_us = esp_timer_get_time();
         input_stats input = input_snapshot();
@@ -446,9 +533,11 @@ void app_main(void)
             input_event event;
             if (xQueueReceive(s_inputs, &event, 0) != pdTRUE) break;
             /* Angle snapshot belongs to this input sample. A later drawing
-             * completion must not change which item a click selects. */
-            gl30_demo_motor_menu(event.motor.epoch,event.motor.session,event.motor.position,
-                event.motor.fraction,event.motor.valid,event.now_ms);
+             * completion must not change which item a click selects. A newer
+             * stop or loss of fresh evidence invalidates the old snapshot. */
+            if(event.motor.valid && !gl30_motor_sample_current(event.stop_generation))
+                event.motor.valid=false;
+            gl30_demo_motor_dial(&event.motor,event.now_ms);
             if (event.kind == INPUT_TOUCH) {
                 if (event.value.touch.valid)
                     gl30_demo_touch(event.value.touch.x, event.value.touch.y,
@@ -462,9 +551,16 @@ void app_main(void)
             }
             gl30_demo_sample(event.now_ms);
             const gl30_model *model=gl30_demo_state();
-            gl30_motor_desire_menu(model->page==GL30_MENU && !model->off && !model->fault &&
-                                  gl30_demo_display_ok(),model->menu_epoch);
+            gl30_dial_request dial=gl30_model_dial_request(model);
+            dial.feel=(uint8_t)model->feel_profile;
+            dial.blocked=dial.blocked || !gl30_demo_display_ok();
+            if(dial.mode==GL30_DIAL_TIMER_FOLLOW) {
+                uint32_t delay=(uint32_t)(esp_timer_get_time()/1000)-model->now_ms;
+                if(delay<=INT32_MAX) dial.value=delay<dial.value?dial.value-delay:0u;
+            }
+            gl30_motor_desire_dial(&dial);
         }
+        update_usb_volume(true);
         /* Never advance past queued input timestamps: a sample captured during
          * painting must still be accepted on the next pass. */
         /* Read-only presentation can use the newest feedback independently of
@@ -473,6 +569,9 @@ void app_main(void)
         gl30_motor_snapshot(&motor);
         gl30_demo_motor_feedback(motor.feedback.state,motor.feedback.fault_bits);
         int64_t tick_started_us = esp_timer_get_time();
+#ifdef ESP_PLATFORM
+        gl30_ring_service(gl30_demo_state(),(uint64_t)tick_started_us,gl30_demo_display_ok());
+#endif
         preferences_service((uint64_t)tick_started_us);
         if(next_frame_us==0) next_frame_us=(uint64_t)tick_started_us;
         /* Completion/spare-ready wakes may flush one immutable prepared frame
@@ -489,11 +588,9 @@ void app_main(void)
                 next_frame_us+=skipped*frame_period_us;
                 s_frame_deadline_drops+=(uint32_t)skipped;
             }
-            gl30_demo_metrics before_raster,after_raster;
-            gl30_demo_get_metrics(&before_raster);
+            uint32_t before_raster=gl30_demo_frame_count();
             gl30_demo_render((uint32_t)(tick_started_us/1000));
-            gl30_demo_get_metrics(&after_raster);
-            bool rastered=after_raster.frames!=before_raster.frames;
+            bool rastered=gl30_demo_frame_count()!=before_raster;
             if(rastered || !gl30_demo_animation_active()) {
                 /* Consume this 60 Hz slot only after it really produced a
                  * raster (or the page became static). If the frame was merely
@@ -507,17 +604,7 @@ void app_main(void)
         }
         s_last_tick_us = (uint32_t)(esp_timer_get_time() - tick_started_us);
         s_last_loop_us = (uint32_t)(esp_timer_get_time() - started_us);
-        /* Rendering can become continuously runnable when the display
-         * pipeline is saturated.  Yield one tick periodically (not once per
-         * frame) so IDLE0 services the watchdog without imposing a 1 ms tax
-         * on every presentation. Trace formatting also gets an explicit
-         * yield because it can hold the main task runnable for many lines. */
-        bool trace_work = gl30_display_trace_service();
-        uint64_t after_work_us = (uint64_t)esp_timer_get_time();
-        if (trace_work || after_work_us - s_last_idle_yield_us >= 100000U) {
-            vTaskDelay(1);
-            s_last_idle_yield_us = (uint64_t)esp_timer_get_time();
-        }
+        ui_yield_if_needed(gl30_display_trace_service());
         /* Raster cadence stays on the 16.667 ms absolute grid. DMA/spare wakes
          * are allowed to service a prepared frame, but never create a raster.
          * If ordinary work crosses a deadline by less than one full period,
@@ -526,12 +613,14 @@ void app_main(void)
         if(frame_blocked) {
             /* Wait for DMA/spare-ready/input to free ownership, but retain a
              * short bounded fallback so a lost notification cannot stall UI. */
-            (void)ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(4));
+            /* At 100 Hz, pdMS_TO_TICKS(4) rounds down to zero. */
+            const TickType_t fallback = pdMS_TO_TICKS(4);
+            ui_wait_for_event(fallback ? fallback : 1U);
             continue;
         }
         if(next_frame_us<=now_us) continue;
         (void)esp_timer_stop(s_frame_timer);
         ESP_ERROR_CHECK(esp_timer_start_once(s_frame_timer,next_frame_us-now_us));
-        (void)ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+        ui_wait_for_event(portMAX_DELAY);
     }
 }

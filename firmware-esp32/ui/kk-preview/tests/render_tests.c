@@ -510,7 +510,184 @@ static void motor_feedback_pending_dma_ownership_contract(void) {
     CHECK(gl30_host_frame_id()==submitted+2u &&
           footer_checksum()!=old_footer && footer_ink()>0);
 }
+static void off_animation_scheduling_contract(void) {
+    CHECK(gl30_demo_init(0,0)); tick(40);
+    gl30_demo_shortcut(0); gl30_demo_rotate(2); gl30_demo_sample(50);
+    click_at(60); gl30_demo_render(410);
+    CHECK(gl30_demo_state()->phase==GL30_RUNNING && gl30_demo_animation_active());
+    uint32_t remaining=gl30_demo_state()->remaining_ms;
+    unsigned frames=gl30_host_frame_id();
+    gl30_demo_shortcut(3); gl30_demo_render(410);
+    CHECK(gl30_demo_state()->off && !gl30_host_power());
+    CHECK(!gl30_demo_animation_active());
+    gl30_demo_sample(1010); gl30_demo_render(1010);
+    CHECK(gl30_demo_state()->phase==GL30_RUNNING &&
+          gl30_demo_state()->remaining_ms==remaining-600U);
+    CHECK(gl30_host_frame_id()==frames && !gl30_demo_animation_active());
+    gl30_demo_shortcut(3); gl30_demo_sample(1011); gl30_demo_render(1011);
+    CHECK(!gl30_demo_state()->off && gl30_host_power() && gl30_demo_animation_active());
+
+    CHECK(gl30_demo_init(0,0)); enter_menu();
+    gl30_demo_rotate(2); gl30_demo_sample(380); click_at(650);
+    CHECK(gl30_demo_state()->page==GL30_APP && gl30_demo_state()->app==GL30_STOPWATCH);
+    click_at(1050); gl30_demo_render(1400);
+    CHECK(gl30_demo_state()->stopwatch_running && gl30_demo_animation_active());
+    uint64_t stopwatch=gl30_demo_state()->stopwatch_ms;
+    frames=gl30_host_frame_id();
+    gl30_demo_shortcut(3); gl30_demo_render(1400);
+    CHECK(gl30_demo_state()->off && !gl30_host_power());
+    CHECK(!gl30_demo_animation_active());
+    gl30_demo_sample(2000); gl30_demo_render(2000);
+    CHECK(gl30_demo_state()->stopwatch_ms==stopwatch+600U);
+    CHECK(gl30_host_frame_id()==frames && !gl30_demo_animation_active());
+    gl30_demo_shortcut(3); gl30_demo_sample(2001); gl30_demo_render(2001);
+    CHECK(!gl30_demo_state()->off && gl30_host_power() && gl30_demo_animation_active());
+
+    CHECK(gl30_demo_init(0,0)); enter_menu();
+    gl30_demo_rotate(1); gl30_demo_sample(380); gl30_demo_render(380);
+    CHECK(gl30_demo_state()->menu_animating && gl30_demo_animation_active());
+    frames=gl30_host_frame_id();
+    gl30_demo_shortcut(3); gl30_demo_render(380);
+    CHECK(gl30_demo_state()->off && !gl30_host_power());
+    CHECK(!gl30_demo_animation_active());
+    gl30_demo_sample(420); gl30_demo_render(420);
+    CHECK(gl30_demo_state()->menu_animating && gl30_host_frame_id()==frames);
+    CHECK(!gl30_demo_animation_active());
+    gl30_demo_shortcut(3); gl30_demo_sample(421); gl30_demo_render(421);
+    CHECK(!gl30_demo_state()->off && gl30_host_power() && gl30_demo_state()->menu_animating);
+    CHECK(gl30_demo_animation_active());
+
+    /* Reach the settings light page through the real menu and edit gesture. */
+    CHECK(gl30_demo_init(0,0)); enter_menu();
+    gl30_demo_rotate(6); gl30_demo_sample(380); click_at(650);
+    CHECK(gl30_demo_state()->app==GL30_SETTINGS &&
+          gl30_demo_state()->settings_page==GL30_SETTINGS_ROOT);
+    gl30_demo_rotate(1); gl30_demo_sample(1020); click_at(1100);
+    CHECK(gl30_demo_state()->app==GL30_SETTINGS &&
+          gl30_demo_state()->settings_page==GL30_SETTINGS_LIGHT);
+    click_at(1500); gl30_demo_rotate(2); gl30_demo_sample(1860);
+    gl30_demo_render(1860);
+    CHECK(gl30_demo_state()->light_editing && gl30_demo_state()->light_effect==2 &&
+          gl30_demo_animation_active());
+    frames=gl30_host_frame_id();
+    gl30_demo_shortcut(3); gl30_demo_render(1860);
+    CHECK(gl30_demo_state()->off && !gl30_host_power());
+    CHECK(!gl30_demo_animation_active());
+    gl30_demo_sample(1910); gl30_demo_render(1910);
+    CHECK(gl30_host_frame_id()==frames && !gl30_demo_animation_active());
+    gl30_demo_shortcut(3); gl30_demo_sample(1911); gl30_demo_render(1911);
+    CHECK(!gl30_demo_state()->off && gl30_host_power() && gl30_demo_animation_active());
+}
+static void settings_root_animation_contract(void) {
+    CHECK(gl30_demo_init(0,0)); enter_menu();
+    gl30_demo_rotate(GL30_SETTINGS); gl30_demo_sample(380); click_at(650);
+    tick(1000);
+    const gl30_model *state=gl30_demo_state();
+    CHECK(state->page==GL30_APP && state->app==GL30_SETTINGS &&
+          state->settings_page==GL30_SETTINGS_ROOT && state->settings_item==0);
+    unsigned root=checksum(),footer=footer_checksum();
+    CHECK(footer_ink()>0 && !gl30_demo_animation_active());
+
+    uint32_t at=1040;
+    gl30_demo_rotate(-1); gl30_demo_sample(at);
+    CHECK(state->settings_item==4 && gl30_demo_animation_active());
+    gl30_model selection=*state;
+    gl30_model_primary(&selection);
+    CHECK(selection.settings_page==GL30_SETTINGS_FUNCTION);
+    gl30_model_back(&selection);
+    CHECK(selection.settings_page==GL30_SETTINGS_ROOT && selection.settings_item==0);
+
+    gl30_demo_render(at+60);
+    unsigned moving=checksum();
+    CHECK(moving!=root && footer_checksum()==footer);
+    tick(at+200);
+    unsigned settled=checksum();
+    CHECK(!gl30_demo_animation_active() && settled!=moving && settled!=root &&
+          footer_checksum()==footer);
+
+    at+=240;
+    for(int item=3;item>=0;item--,at+=240) {
+        gl30_demo_rotate(-1); gl30_demo_sample(at);
+        CHECK(state->settings_item==item);
+        tick(at+200);
+    }
+    CHECK(!gl30_demo_animation_active() && checksum()==root);
+
+    /* Reverse the slide across the wrap before it settles. */
+    gl30_demo_rotate(-1); tick(at); at+=60; tick(at);
+    CHECK(gl30_demo_animation_active() && checksum()!=root);
+    gl30_demo_rotate(1); gl30_demo_sample(at);
+    CHECK(state->settings_item==0 && gl30_demo_animation_active());
+    tick(at+200);
+    CHECK(!gl30_demo_animation_active() && checksum()==root);
+}
+
+static void settings_function_animation_contract(void) {
+    CHECK(gl30_demo_init(0,0)); gl30_demo_shortcut(1);
+    gl30_demo_motor_feedback(GL30_MOTOR_READY,0); tick(40);
+    const gl30_model *state=gl30_demo_state();
+    unsigned volume_frame=checksum(),footer=footer_checksum();
+    int volume=state->volume;
+    CHECK(footer_ink()>0);
+
+    gl30_demo_button(true,100); gl30_demo_sample(120); gl30_demo_sample(750);
+    gl30_demo_button(false,760); tick(780);
+    CHECK(state->app==GL30_SETTINGS && state->settings_page==GL30_SETTINGS_FUNCTION &&
+          state->settings_function==GL30_VOLUME && !state->settings_editing);
+    unsigned functions=checksum();
+    CHECK(footer_checksum()==footer);
+
+    uint32_t at=820;
+    gl30_demo_rotate(1); gl30_demo_sample(at);
+    CHECK(state->settings_function==GL30_STOPWATCH && gl30_demo_animation_active());
+    tick(at+60);
+    unsigned moving=checksum();
+    CHECK(moving!=functions && footer_checksum()==footer);
+    tick(at+200);
+    unsigned settled=checksum();
+    CHECK(!gl30_demo_animation_active() && settled!=moving && settled!=functions &&
+          footer_checksum()==footer);
+
+    const gl30_app order[]={GL30_ALARM,GL30_WEATHER,GL30_FEEL,GL30_CALENDAR,
+                           GL30_TIMER,GL30_VOLUME};
+    at+=240;
+    for(unsigned i=0;i<sizeof(order)/sizeof(*order);i++,at+=240) {
+        gl30_demo_rotate(1); gl30_demo_sample(at);
+        CHECK(state->settings_function==order[i]);
+        tick(at+200);
+    }
+    CHECK(!gl30_demo_animation_active() && checksum()==functions);
+
+    click_at(at);
+    CHECK(state->settings_editing && state->volume_step_percent==1);
+    at+=390;
+    gl30_demo_rotate(1); tick(at);
+    CHECK(state->settings_function==GL30_VOLUME && state->settings_editing &&
+          state->volume_step_percent==5 && state->volume==volume &&
+          !gl30_demo_animation_active());
+    click_at(at+40);
+    CHECK(!state->settings_editing);
+
+    /* Wrap backwards and use a double-click to leave during the slide. */
+    at+=430;
+    gl30_demo_rotate(-2); tick(at);
+    CHECK(state->settings_function==GL30_CALENDAR && gl30_demo_animation_active());
+    gl30_demo_button(true,at+5); gl30_demo_sample(at+25);
+    gl30_demo_button(false,at+30); tick(at+50);
+    gl30_demo_button(true,at+55); gl30_demo_sample(at+75);
+    gl30_demo_button(false,at+80); gl30_demo_sample(at+99);
+    CHECK(gl30_demo_animation_active());
+    tick(at+100);
+    CHECK(state->page==GL30_APP && state->app==GL30_VOLUME &&
+          !gl30_demo_animation_active() && checksum()==volume_frame);
+    tick(at+200);
+    CHECK(checksum()==volume_frame && !gl30_demo_animation_active() && gl30_demo_display_ok());
+}
+
 int main(void) {
+    settings_root_animation_contract();
+    settings_function_animation_contract();
+    off_animation_scheduling_contract();
     motor_feedback_render_contract();
     motor_feedback_preserves_timer_stopwatch_and_gesture();
     motor_feedback_menu_cache_contract();

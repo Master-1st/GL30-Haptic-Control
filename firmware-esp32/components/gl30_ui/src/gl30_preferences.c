@@ -7,6 +7,12 @@
 static bool valid_step(int value) {
     return value==1 || value==5 || value==10;
 }
+static int preferences_alarm_minute(const gl30_preferences *p) {
+    return (GL30_DEFAULT_ALARM_HOUR+p->alarm_hour_offset)*60+p->alarm_minute;
+}
+static bool valid_alarm_minute(int minute) {
+    return minute>=0 && minute<GL30_DAY_MINUTES;
+}
 
 static bool valid_preferences(const gl30_preferences *p) {
     return p!=NULL && p->volume<=100u && p->light_effect<=3u &&
@@ -15,7 +21,8 @@ static bool valid_preferences(const gl30_preferences *p) {
         p->language<=1u && valid_step(p->timer_step_minutes) &&
         valid_step(p->volume_step_percent) && p->stopwatch_show_centis<=1u &&
         p->alarm_enabled<=1u && p->weather_fahrenheit<=1u &&
-        p->feel_profile<=2u && p->calendar_monday_first<=1u;
+        p->feel_profile<=2u && p->calendar_monday_first<=1u &&
+        p->alarm_minute<60u && valid_alarm_minute(preferences_alarm_minute(p));
 }
 
 static void store_u16_le(uint8_t *out,uint16_t value) {
@@ -40,7 +47,9 @@ static uint32_t load_u32_le(const uint8_t *in) {
 }
 
 bool gl30_preferences_capture(const gl30_model *model,gl30_preferences *out) {
-    if(model==NULL || out==NULL || model->volume<0 || model->volume>100 ||
+    if(model==NULL || out==NULL) return false;
+    int minute=gl30_model_alarm_minute(model);
+    if(model->volume<0 || model->volume>100 ||
        model->light_effect<0 || model->light_effect>3 ||
        model->light_color<0 || model->light_color>5 ||
        model->light_brightness<0 || model->light_brightness>100 ||
@@ -49,7 +58,8 @@ bool gl30_preferences_capture(const gl30_model *model,gl30_preferences *out) {
         model->language!=GL30_LANGUAGE_CHINESE) ||
        !valid_step(model->timer_step_minutes) ||
        !valid_step(model->volume_step_percent) ||
-       model->feel_profile<0 || model->feel_profile>2) {
+       model->feel_profile<0 || model->feel_profile>2 ||
+       !valid_alarm_minute(minute)) {
         return false;
     }
 
@@ -66,7 +76,9 @@ bool gl30_preferences_capture(const gl30_model *model,gl30_preferences *out) {
         .alarm_enabled=model->alarm_enabled?1u:0u,
         .weather_fahrenheit=model->weather_fahrenheit?1u:0u,
         .feel_profile=(uint8_t)model->feel_profile,
-        .calendar_monday_first=model->calendar_monday_first?1u:0u
+        .calendar_monday_first=model->calendar_monday_first?1u:0u,
+        .alarm_hour_offset=(int8_t)(minute/60-GL30_DEFAULT_ALARM_HOUR),
+        .alarm_minute=(uint8_t)(minute%60)
     };
     *out=candidate;
     return true;
@@ -85,6 +97,7 @@ bool gl30_preferences_apply(gl30_model *model,const gl30_preferences *preference
     model->volume_step_percent=(int)preferences->volume_step_percent;
     model->stopwatch_show_centis=preferences->stopwatch_show_centis!=0u;
     model->alarm_enabled=preferences->alarm_enabled!=0u;
+    model->alarm_minute_offset=(int16_t)(preferences_alarm_minute(preferences)-GL30_DEFAULT_ALARM_MINUTE);
     model->weather_fahrenheit=preferences->weather_fahrenheit!=0u;
     model->feel_profile=(int)preferences->feel_profile;
     model->calendar_monday_first=preferences->calendar_monday_first!=0u;
@@ -100,6 +113,7 @@ bool gl30_preferences_equal(const gl30_preferences *a,const gl30_preferences *b)
         a->volume_step_percent==b->volume_step_percent &&
         a->stopwatch_show_centis==b->stopwatch_show_centis &&
         a->alarm_enabled==b->alarm_enabled &&
+        a->alarm_hour_offset==b->alarm_hour_offset && a->alarm_minute==b->alarm_minute &&
         a->weather_fahrenheit==b->weather_fahrenheit &&
         a->feel_profile==b->feel_profile &&
         a->calendar_monday_first==b->calendar_monday_first;
@@ -111,7 +125,11 @@ bool gl30_preferences_encode(const gl30_preferences *preferences,
 
     uint8_t record[GL30_PREFERENCES_RECORD_BYTES]={0};
     record[0]='G'; record[1]='L'; record[2]='3'; record[3]='0';
-    store_u16_le(&record[4],1u);
+    /* The default needs no extra data. Preserve the original record byte for
+     * byte there; v2 uses two formerly reserved bytes for a nondefault time. */
+    int minute=preferences_alarm_minute(preferences);
+    bool custom_alarm=minute!=GL30_DEFAULT_ALARM_MINUTE;
+    store_u16_le(&record[4],custom_alarm?2u:1u);
     store_u16_le(&record[6],(uint16_t)GL30_PREFERENCES_RECORD_BYTES);
     record[8]=preferences->volume;
     record[9]=preferences->light_effect;
@@ -126,6 +144,7 @@ bool gl30_preferences_encode(const gl30_preferences *preferences,
     record[18]=preferences->weather_fahrenheit;
     record[19]=preferences->feel_profile;
     record[20]=preferences->calendar_monday_first;
+    if(custom_alarm) store_u16_le(&record[21],(uint16_t)(minute+1));
 
     uint32_t crc;
     gl30_crc32c(record,24u,&crc);
@@ -138,11 +157,18 @@ bool gl30_preferences_decode(const uint8_t *data,size_t length,
                              gl30_preferences *out) {
     if(data==NULL || out==NULL || length!=GL30_PREFERENCES_RECORD_BYTES ||
        data[0]!='G' || data[1]!='L' || data[2]!='3' || data[3]!='0' ||
-       load_u16_le(&data[4])!=1u ||
-       load_u16_le(&data[6])!=GL30_PREFERENCES_RECORD_BYTES ||
-       data[21]!=0u || data[22]!=0u || data[23]!=0u) {
+       load_u16_le(&data[6])!=GL30_PREFERENCES_RECORD_BYTES || data[23]!=0u) {
         return false;
     }
+    uint16_t version=load_u16_le(&data[4]);
+    uint16_t alarm=load_u16_le(&data[21]); /* Minute plus one includes midnight. */
+    int minute=GL30_DEFAULT_ALARM_MINUTE;
+    if(version==1u) {
+        if(alarm!=0u) return false;
+    } else if(version==2u) {
+        if(alarm==0u || alarm>GL30_DAY_MINUTES) return false;
+        minute=(int)alarm-1;
+    } else return false;
 
     uint32_t crc;
     gl30_crc32c(data,24u,&crc);
@@ -161,7 +187,9 @@ bool gl30_preferences_decode(const uint8_t *data,size_t length,
         .alarm_enabled=data[17],
         .weather_fahrenheit=data[18],
         .feel_profile=data[19],
-        .calendar_monday_first=data[20]
+        .calendar_monday_first=data[20],
+        .alarm_hour_offset=(int8_t)(minute/60-GL30_DEFAULT_ALARM_HOUR),
+        .alarm_minute=(uint8_t)(minute%60)
     };
     if(!valid_preferences(&candidate)) return false;
 

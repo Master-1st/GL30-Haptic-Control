@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 project(gl30_stm32_c_host_tests C)
 
+option(GL30_R10_ONLY "Build the A-board tests without evaluation-board sources" OFF)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
@@ -20,7 +21,6 @@ add_library(gl30_host_test_sources STATIC
   "${STM32_SRC_DIR}/control/current_zero.c"
   "${STM32_SRC_DIR}/control/control_lease.c"
   "${STM32_SRC_DIR}/haptics/haptics.c"
-  "${STM32_SRC_DIR}/bench/NUCLEO_G474RE_FOC/Core/Src/bench_haptics.c"
   "${STM32_SRC_DIR}/safety/safety_supervisor.c"
   "${STM32_SRC_DIR}/trace/trace_buffer.c"
 )
@@ -34,11 +34,16 @@ target_include_directories(gl30_host_test_sources PRIVATE
   "${STM32_SRC_DIR}/protocol"
   "${STM32_SRC_DIR}/safety"
   "${STM32_SRC_DIR}/config"
-  "${STM32_SRC_DIR}/bench/NUCLEO_G474RE_FOC/Core/Inc"
 )
 
 target_compile_definitions(gl30_host_test_sources PRIVATE GL30_BUILD_ONLY=1)
 
+enable_testing()
+if(NOT GL30_R10_ONLY)
+target_sources(gl30_host_test_sources PRIVATE
+  "${STM32_SRC_DIR}/bench/NUCLEO_G474RE_FOC/Core/Src/bench_haptics.c")
+target_include_directories(gl30_host_test_sources PRIVATE
+  "${STM32_SRC_DIR}/bench/NUCLEO_G474RE_FOC/Core/Inc")
 add_executable(gl30_host_tests gl30_host_tests.c)
 target_link_libraries(gl30_host_tests PRIVATE gl30_host_test_sources)
 if (NOT MSVC)
@@ -59,8 +64,8 @@ target_compile_definitions(gl30_host_tests PRIVATE
   GL30_V1_JSON_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../../protocol/generated/v1.json"
 )
 
-enable_testing()
 add_test(NAME gl30-host-tests COMMAND gl30_host_tests)
+endif()
 
 add_executable(control_lease_tests control_lease_tests.c)
 target_link_libraries(control_lease_tests PRIVATE gl30_host_test_sources)
@@ -81,6 +86,7 @@ target_include_directories(foc_safety_tests PRIVATE
 add_test(NAME foc-safety-tests COMMAND foc_safety_tests)
 set_tests_properties(foc-safety-tests PROPERTIES TIMEOUT 5)
 
+if(NOT GL30_R10_ONLY)
 add_executable(bench_safety_tests bench_safety_tests.c
   "${STM32_SRC_DIR}/bench/NUCLEO_G474RE_FOC/Core/Src/bench_safety.c"
   "${STM32_SRC_DIR}/drivers/as5048a.c")
@@ -132,6 +138,7 @@ if (NOT MSVC)
   target_link_libraries(haptic_behaviour_tests PRIVATE m)
 endif()
 add_test(NAME haptic-behaviour-tests COMMAND haptic_behaviour_tests)
+
 set_tests_properties(haptic-behaviour-tests PROPERTIES TIMEOUT 5)
 
 # Actual Q1.31 platform port + FOC, with only ST LL transport simulated.
@@ -147,6 +154,8 @@ if (NOT MSVC)
 endif()
 add_test(NAME bench-cordic-tests COMMAND bench_cordic_tests)
 set_tests_properties(bench-cordic-tests PROPERTIES TIMEOUT 5)
+
+endif()
 
 # Product-only hardware branches were not covered by GL30_BUILD_ONLY tests.
 add_executable(product_timebase_tests product_timebase_tests.c)
@@ -299,3 +308,83 @@ if(NOT MSVC)
 endif()
 add_test(NAME product-power-startup-tests COMMAND product_power_startup_tests)
 set_tests_properties(product-power-startup-tests PROPERTIES TIMEOUT 5)
+
+# Reuse the same extracted product code with its real, uncalibrated settings.
+foreach(mode IN ITEMS 0 1)
+  set(t r10_gate_${mode})
+  add_executable(${t} $<TARGET_PROPERTY:product_power_startup_tests,SOURCES>)
+  target_include_directories(${t} PRIVATE
+    $<TARGET_PROPERTY:product_power_startup_tests,INCLUDE_DIRECTORIES>)
+  target_compile_definitions(${t} PRIVATE GL30_R10_GATE_TEST=1 GL30_R10_LOGIC_ONLY=${mode})
+  if(NOT MSVC)
+    target_link_libraries(${t} PRIVATE m)
+  endif()
+  add_test(NAME r10-gate-${mode} COMMAND ${t})
+  set_tests_properties(r10-gate-${mode} PROPERTIES TIMEOUT 5)
+endforeach()
+
+add_executable(bq25798_tests bq25798_tests.c
+  "${STM32_SRC_DIR}/drivers/bq25798.c")
+add_test(NAME bq25798-tests COMMAND bq25798_tests)
+set_tests_properties(bq25798-tests PROPERTIES TIMEOUT 5)
+
+add_executable(phase_align_tests phase_align_tests.c
+  "${STM32_SRC_DIR}/control/phase_align.c")
+if(NOT MSVC)
+  target_link_libraries(phase_align_tests PRIVATE m)
+endif()
+add_test(NAME phase-align-tests COMMAND phase_align_tests)
+set_tests_properties(phase-align-tests PROPERTIES TIMEOUT 5)
+
+set(ALIGNMENT_SOURCE "")
+foreach(ALIGNMENT_RANGE IN ITEMS STATE SERVICE)
+  if(ALIGNMENT_RANGE STREQUAL "STATE")
+    set(ALIGNMENT_START_MARKER "typedef struct {\n  uint32_t magic, request, heartbeat,")
+    set(ALIGNMENT_END_MARKER "#endif\n\nstatic uint16_t saturate_u16(")
+  else()
+    set(ALIGNMENT_START_MARKER "static bool alignment_permitted(void) {")
+    set(ALIGNMENT_END_MARKER "#endif\n\nvoid gl30_app_run_once(void) {")
+  endif()
+  string(FIND "${PRODUCT_APP_SOURCE}" "${ALIGNMENT_START_MARKER}" ALIGNMENT_START)
+  string(FIND "${PRODUCT_APP_SOURCE}" "${ALIGNMENT_END_MARKER}" ALIGNMENT_END)
+  if(ALIGNMENT_START LESS 0 OR ALIGNMENT_END LESS ALIGNMENT_START)
+    message(FATAL_ERROR "Cannot locate product alignment code for host regression")
+  endif()
+  math(EXPR ALIGNMENT_LENGTH "${ALIGNMENT_END} - ${ALIGNMENT_START}")
+  string(SUBSTRING "${PRODUCT_APP_SOURCE}" ${ALIGNMENT_START} ${ALIGNMENT_LENGTH} ALIGNMENT_RANGE_SOURCE)
+  string(APPEND ALIGNMENT_SOURCE "${ALIGNMENT_RANGE_SOURCE}\n")
+endforeach()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/product_alignment_under_test.inc" "${ALIGNMENT_SOURCE}")
+
+add_executable(r11_alignment_gate_tests $<TARGET_PROPERTY:product_power_startup_tests,SOURCES>)
+target_include_directories(r11_alignment_gate_tests PRIVATE
+  $<TARGET_PROPERTY:product_power_startup_tests,INCLUDE_DIRECTORIES>)
+target_compile_definitions(r11_alignment_gate_tests PRIVATE
+  GL30_R10_GATE_TEST=1 GL30_R11_CALIBRATE=1)
+if(NOT MSVC)
+  target_link_libraries(r11_alignment_gate_tests PRIVATE m)
+endif()
+add_test(NAME r11-alignment-gate-tests COMMAND r11_alignment_gate_tests)
+set_tests_properties(r11-alignment-gate-tests PROPERTIES TIMEOUT 5)
+
+add_executable(phase_direction_tests phase_direction_tests.c
+  "${STM32_SRC_DIR}/control/foc.c"
+  "${STM32_SRC_DIR}/haptics/haptics.c")
+target_include_directories(phase_direction_tests PRIVATE
+  "${STM32_SRC_DIR}/config" "${STM32_SRC_DIR}/control" "${STM32_SRC_DIR}/protocol")
+target_compile_definitions(phase_direction_tests PRIVATE
+  GL30_ELECTRICAL_ZERO_VALID=1 GL30_ELECTRICAL_ZERO_RAD=0.35f GL30_PHASE_DIRECTION=-1.0f)
+if(NOT MSVC)
+  target_link_libraries(phase_direction_tests PRIVATE m)
+endif()
+add_test(NAME phase-direction-tests COMMAND phase_direction_tests)
+set_tests_properties(phase-direction-tests PROPERTIES TIMEOUT 5)
+
+add_executable(click_tests click_tests.c)
+target_link_libraries(click_tests PRIVATE gl30_host_test_sources)
+target_include_directories(click_tests PRIVATE
+  "${STM32_SRC_DIR}" "${STM32_SRC_DIR}/control" "${STM32_SRC_DIR}/protocol")
+if(NOT MSVC)
+  target_link_libraries(click_tests PRIVATE m)
+endif()
+add_test(NAME haptic-click-tests COMMAND click_tests)

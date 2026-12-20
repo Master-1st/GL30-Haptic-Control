@@ -3,11 +3,27 @@
 
 #include <stdint.h>
 
-/* Product firmware inputs, reconciled with A-SCH-INPUT-20260914.
- * HARDWARE_TUNE_REQUIRED values, the unqualified encoder port and pending
- * power sequence are not measured/qualified first-power settings. */
+/* A-R11 / STM32G474CET6, R7 netlist, R11 copper. PA11 is NC.
+ * HARDWARE_TUNE_REQUIRED values, the encoder port and power sequence are not measured/qualified first-power settings. */
 
 #define GL30_HARDWARE_TUNE_REQUIRED 1
+#define GL30_HAS_VEML7700 0  /* Optional daughterboard, absent on A R11 / B R2. */
+#define GL30_PCB_REVISION 11u
+#ifndef GL30_R10_LOGIC_ONLY
+#define GL30_R10_LOGIC_ONLY 0
+#endif
+#ifndef GL30_R11_CALIBRATE
+#define GL30_R11_CALIBRATE 0
+#endif
+#if GL30_R11_CALIBRATE && (GL30_R10_LOGIC_ONLY || defined(GL30_R11_PRODUCT))
+#error Conflicting GL30 firmware targets
+#endif
+
+/* TIM1 CCR4 = 1950, TRGO2 rising on the down ramp. Check both actual
+ * counter headroom and elapsed CPU cycles before opening the preload window.
+ * The ISR total-time limit below is independent of this earlier deadline. */
+#define GL30_PWM_COMMIT_GUARD_TICKS  160u
+#define GL30_PWM_COMMIT_LIMIT_CYCLES 1700u
 
 /* Clocks. HSE 24 MHz -> PLL -> 160 MHz. */
 #define GL30_HSE_HZ                 24000000u
@@ -85,8 +101,9 @@
 #define GL30_COMM_WARN_US                 10000u
 #define GL30_COMM_SAFE_ZERO_US            20000u
 #define GL30_COMM_LOST_US                100000u
-/* Conservative control-readiness default; replace only from vendor timing data. */
-#define GL30_ENCODER_STALE_US               250u
+/* Sample age starts before the SPI exchange. Allow one 4 kHz period plus
+ * its bounded transfer and interrupt jitter, never two missed periods. */
+#define GL30_ENCODER_STALE_US               325u
 #define GL30_ADC_SYNC_BAD_LIMIT                1u
 #define GL30_FOC_DEADLINE_CYCLES       3200u /* 20 us at 160 MHz. */
 #define GL30_IWDG_NOMINAL_TIMEOUT_MS          64u
@@ -121,9 +138,22 @@
 #define GL30_CURRENT_HARD_LIMIT_A              1.75f
 #define GL30_USER_TORQUE_LIMIT_NM              0.060f
 #define GL30_SELF_DRIVE_LIMIT_NM               0.015f
+/* Keep factory images uncommissioned. Only the dedicated product target
+ * may consume a locally generated, MCU-bound calibration. */
+#if defined(GL30_R11_PRODUCT) && !GL30_R10_LOGIC_ONLY
+#if __has_include("commissioned.local.h")
+#include "commissioned.local.h"
+#ifndef GL30_UNIT_UID0
+#error Missing device identity in commissioned.local.h
+#endif
+#define GL30_ELECTRICAL_ZERO_VALID 1u
+#endif
+#endif
+#ifndef GL30_ELECTRICAL_ZERO_VALID
 #define GL30_ELECTRICAL_ZERO_RAD                0.0f
 #define GL30_ELECTRICAL_ZERO_VALID                0u /* Set to 1 only after phase alignment. */
 #define GL30_PHASE_DIRECTION                    1.0f
+#endif
 
 /* ADC/DRV8316 CSA initial conversion. VREF=3.3 V, bidirectional output zero
  * at VREF/2, CSA_GAIN=0.6 V/A. Per-channel zero is measured at every boot. */
@@ -200,10 +230,10 @@ static const gl30_pin_desc_t GL30_PINMAP[] = {
   {19u, '-', 0u, 0u, GL30_PIN_POWER,     "VSSA" },
   {20u, '-', 0u, 0u, GL30_PIN_POWER,     "VREF_PLUS_3V3A" },
   {21u, '-', 0u, 0u, GL30_PIN_POWER,     "VDDA_3V3A" },
-  {22u, 'B',10u, 7u, GL30_PIN_AF,        "USART3_TX_TO_ESP_J1_12_RX" },
+  {22u, 'B',10u, 7u, GL30_PIN_AF,        "STM_UART_TX_TO_U8_J6_2" },
   {23u, '-', 0u, 0u, GL30_PIN_POWER,     "VSS" },
   {24u, '-', 0u, 0u, GL30_PIN_POWER,     "VDD_3V3" },
-  {25u, 'B',11u, 7u, GL30_PIN_AF,        "USART3_RX_FROM_ESP_J1_11_TX" },
+  {25u, 'B',11u, 7u, GL30_PIN_AF,        "STM_UART_RX_FROM_U8_J6_3" },
   {26u, 'B',12u, 6u, GL30_PIN_AF,        "HARD_FAULT_N_TIM1_BKIN" },
   {27u, 'B',13u, 6u, GL30_PIN_AF,        "DRV_INLA_TIM1_CH1N" },
   {28u, 'B',14u, 6u, GL30_PIN_AF,        "DRV_INLB_TIM1_CH2N" },
@@ -211,18 +241,18 @@ static const gl30_pin_desc_t GL30_PINMAP[] = {
   {30u, 'A', 8u, 6u, GL30_PIN_AF,        "DRV_INHA_TIM1_CH1" },
   {31u, 'A', 9u, 6u, GL30_PIN_AF,        "DRV_INHB_TIM1_CH2" },
   {32u, 'A',10u, 6u, GL30_PIN_AF,        "DRV_INHC_TIM1_CH3" },
-  {33u, 'A',11u,11u, GL30_PIN_AF,        "ADC_SAMPLE_TRIG_TIM1_CH4" },
+  {33u, 'A',11u, 0u, GL30_PIN_RESERVED,  "NC_PA11_INTERNAL_OC4REF" },
   {34u, 'A',12u, 0u, GL30_PIN_OUTPUT_PP, "DRV8316_NSLEEP" },
   {35u, '-', 0u, 0u, GL30_PIN_POWER,     "VSS" },
   {36u, '-', 0u, 0u, GL30_PIN_POWER,     "VDD_3V3" },
   {37u, 'A',13u, 0u, GL30_PIN_RESERVED,  "SWDIO" },
   {38u, 'A',14u, 0u, GL30_PIN_RESERVED,  "SWCLK" },
-  {39u, 'A',15u, 4u, GL30_PIN_AF,        "I2C1_SCL_INA228_VEML7700" },
+  {39u, 'A',15u, 4u, GL30_PIN_AF,        "I2C1_SCL_INA228_VEML7700_BQ25798" },
   {40u, 'B', 3u, 6u, GL30_PIN_AF,        "DRV8316_SPI3_SCK" },
   {41u, 'B', 4u, 6u, GL30_PIN_AF,        "DRV8316_SPI3_MISO" },
   {42u, 'B', 5u, 6u, GL30_PIN_AF,        "DRV8316_SPI3_MOSI" },
   {43u, 'B', 6u, 0u, GL30_PIN_OUTPUT_PP, "DRV8316_CS_N" },
-  {44u, 'B', 7u, 4u, GL30_PIN_AF,        "I2C1_SDA_INA228_VEML7700" },
+  {44u, 'B', 7u, 4u, GL30_PIN_AF,        "I2C1_SDA_INA228_VEML7700_BQ25798" },
   {45u, 'B', 8u, 0u, GL30_PIN_INPUT,     "BOOT0_STRAP" },
   {46u, 'B', 9u, 0u, GL30_PIN_OUTPUT_PP, "MOTOR_PWR_EN" },
   {47u, '-', 0u, 0u, GL30_PIN_POWER,     "VSS" },

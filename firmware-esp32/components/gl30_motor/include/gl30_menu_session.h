@@ -4,18 +4,26 @@
 #include "gl30_motor_feedback.h"
 
 #define GL30_MENU_PROFILE_ID 0x4d454e55u
+#define GL30_VOLUME_PROFILE_ID 0x564f4c55u
+#define GL30_TIMER_EDIT_PROFILE_ID 0x54454454u
+#define GL30_TIMER_FOLLOW_PROFILE_ID 0x54464f4cu
 #define GL30_MENU_WIDTH_RAD 0.7853981633974483f
+#define GL30_ADJUST_WIDTH_RAD 0.2617993877991494f
 #define GL30_MENU_UI_TIMEOUT_US 500000u
-typedef struct {
-    uint32_t epoch, session;
-    int32_t position;
-    float fraction;
-    bool valid;
-} gl30_menu_sample;
+typedef gl30_dial_sample gl30_menu_sample;
 typedef struct {
     gl30_haptic_command_t command;
+    gl30_dial_request dial;
     uint32_t epoch, nonce;
     uint64_t requested_us, ui_updated_us;
+    uint64_t zero_sent_us, profile_sent_us;
+    uint32_t origin_value, step_units, value_limit;
+    float timer_zero_rad, manual_origin_rad;
+    uint64_t follow_updated_us, tracked_fast_us, reverse_started_us, manual_motion_us;
+    float sent_target_rad, reverse_origin_rad, manual_motion_rad;
+    int32_t endstop_position;
+    int8_t endstop_latched;
+    bool dial_published, waiting_zero, timer_manual, timer_expired;
     bool armed, menu, configured, acknowledged, stop_pending;
 } gl30_menu_session;
 
@@ -34,11 +42,15 @@ static inline bool gl30_menu_session_command_is_zero(
 
 void gl30_menu_session_init(gl30_menu_session *s,uint32_t nonce_seed);
 void gl30_menu_session_desire(gl30_menu_session *s,bool menu,uint32_t epoch,uint64_t published_us);
+void gl30_menu_session_desire_dial(gl30_menu_session *s,const gl30_dial_request *dial,
+                                  uint64_t published_us);
 void gl30_menu_session_arm(gl30_menu_session *s,bool arm);
 /* Apply an explicit stop intent, giving the zero command a fresh nonce. */
 void gl30_menu_session_stop(gl30_menu_session *s);
 /* A pending zero command is retained until the transport accepts all bytes. */
 void gl30_menu_session_sent(gl30_menu_session *s);
+/* The UART owner records full-frame acceptance for zero and profile echoes. */
+void gl30_menu_session_frame_sent(gl30_menu_session *s,uint64_t at_us);
 /* Session-level echo condition only; the owner must also fence the live arm
  * gate under lock, and callers should read published status via
  * gl30_motor_snapshot. This is not global authorization or proof of physical

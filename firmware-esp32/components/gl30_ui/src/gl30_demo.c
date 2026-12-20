@@ -13,12 +13,11 @@
 extern const uint8_t gl30_font_body[],gl30_font_title[];
 static gl30_model state,render_view;
 static gl30_gesture gesture;
-static bool raw_button,display_off,initialized,touch_down,touch_drag;
+static bool raw_button,display_off,initialized,touch_down,touch_drag,touch_consumed;
 static bool redraw,known_dirty;
 static bool maintenance;
-static uint8_t menu_full_refresh,menu_label_refresh;
+static uint8_t menu_full_refresh;
 static gl30_page menu_last_page;
-static int menu_last_index;
 static gl30_motor_feedback_state menu_last_motor;
 static int16_t rotation_queue;
 static int last_contrast;
@@ -43,19 +42,22 @@ static void sync_ui_language(void) {
     } else {
         application.texts=(KK_UI_Texts){"Back","Cancel","OK","On","Off","Notice"};
     }
+    menu_last_page=GL30_HOME; /* The persistent motor footer is localized. */
     ui_language=(int)state.language;
 }
 
 bool gl30_demo_init(uint32_t now_ms,uint64_t unix_seconds) {
     initialized=false; maintenance=false; raw_button=display_off=touch_down=touch_drag=false;
+    touch_consumed=false;
     rotation_queue=0; last_contrast=-1; display_error=0; redraw=true; known_dirty=true;
-    menu_full_refresh=menu_label_refresh=0; menu_last_page=GL30_HOME; menu_last_index=-1; ui_language=-1;
+    menu_full_refresh=0; menu_last_page=GL30_HOME; ui_language=-1;
     menu_last_motor=GL30_MOTOR_OFFLINE;
     memset(&metrics,0,sizeof(metrics)); memset(update_history,0,sizeof(update_history));
     memset(&frame_metrics,0,sizeof(frame_metrics));
     gl30_model_init(&state,now_ms,unix_seconds);
     sync_ui_language();
     gl30_gesture_init(&gesture,false,now_ms);
+    gl30_render_prepare_menu();
     if(OLED_Init()!=OLED_OK) return false;
     OLED_SetColor(0xffff,0); OLED_SetFont(gl30_font_body);
     if(KK_UI_Init(&application)!=KK_UI_OK) return false;
@@ -73,52 +75,38 @@ void gl30_demo_maintenance(bool active) {
     if(!active) { redraw=known_dirty=true; KK_UI_Invalidate(); }
 }
 
-/* All moving symbols and their orbit stay within y=56..366. Keep this whole
- * band in the retire-clear region so cached framebuffers cannot retain ghosts.
- * The selected title below the band is refreshed in every physical buffer. */
-#define GL30_MENU_DYNAMIC_Y0 56U
-#define GL30_MENU_DYNAMIC_Y1 366U
-#define GL30_MENU_LABEL_Y1 430U
+/* The title, icons, position indicator and any fault banner share this
+ * band. Keep the 432..465 motor footer in each physical framebuffer. */
+#define GL30_MENU_DYNAMIC_Y0 48U
+#define GL30_MENU_DYNAMIC_Y1 432U
 
 static void prepare_menu_raster(void) {
 #if !GL30_MENU_CACHE
     OLED_SetClearRows(0U,OLED_GetHeight());
     gl30_render_set_menu_mode(0U);
     return;
-#endif
-    if(state.page!=GL30_MENU) {
-        menu_full_refresh=menu_label_refresh=0;
-        menu_last_page=state.page; menu_last_index=state.menu_index;
+#else
+    if(render_view.page!=GL30_MENU || render_view.alarm_ringing || render_view.touch_feedback) {
+        menu_full_refresh=0;
+        /* An overlay can paint the usually persistent menu footer. Rebuild
+         * that chrome in each buffer when the unoccluded menu returns. */
+        menu_last_page=GL30_HOME;
         OLED_SetClearRows(0U,OLED_GetHeight());
         gl30_render_set_menu_mode(0U);
         return;
     }
-    if(menu_last_page!=GL30_MENU || menu_last_motor!=state.motor_state) {
-        /* Prime every physical framebuffer with persistent top/bottom chrome. */
-        menu_full_refresh=OLED_GetFrameBufferCount(); menu_label_refresh=0U;
-    } else if(menu_last_index!=state.menu_index) {
-        if(menu_full_refresh!=0U) {
-            /* One physical buffer may still contain chrome for the previous
-             * index. Restart priming so every buffer gets the new title. */
-            menu_full_refresh=OLED_GetFrameBufferCount(); menu_label_refresh=0U;
-        } else {
-            /* The selected title lives below the carousel band. Refresh it
-             * once in each framebuffer, then preserve it like other chrome. */
-            menu_label_refresh=OLED_GetFrameBufferCount();
-        }
-    }
-    menu_last_page=state.page; menu_last_index=state.menu_index;
+    if(menu_last_page!=GL30_MENU || menu_last_motor!=state.motor_state)
+        menu_full_refresh=OLED_GetFrameBufferCount();
+    menu_last_page=state.page;
     menu_last_motor=state.motor_state;
     if(menu_full_refresh!=0U) {
         OLED_SetClearRows(0U,OLED_GetHeight());
         gl30_render_set_menu_mode(0U);
-    } else if(menu_label_refresh!=0U) {
-        OLED_SetClearRows(GL30_MENU_DYNAMIC_Y0,GL30_MENU_LABEL_Y1);
-        gl30_render_set_menu_mode(1U);
     } else {
         OLED_SetClearRows(GL30_MENU_DYNAMIC_Y0,GL30_MENU_DYNAMIC_Y1);
         gl30_render_set_menu_mode(2U);
     }
+#endif
 }
 
 static void finish_menu_raster(void) {
@@ -126,44 +114,53 @@ static void finish_menu_raster(void) {
     OLED_SetRetireClearRows(0U,OLED_GetHeight());
     OLED_SetClearRows(0U,OLED_GetHeight());
     return;
-#endif
-    if(render_view.page!=GL30_MENU) {
+#else
+    if(render_view.page!=GL30_MENU || render_view.alarm_ringing || render_view.touch_feedback) {
         OLED_SetRetireClearRows(0U,OLED_GetHeight());
         OLED_SetClearRows(0U,OLED_GetHeight());
         return;
     }
-    /* Every menu framebuffer owns persistent chrome. Regardless of whether
-     * this particular pass was a full prime or label refresh, retirement only
-     * erases the animated carousel band. A later pre-draw policy widens the
-     * clear if the selected label or whole page must change. */
     OLED_SetRetireClearRows(GL30_MENU_DYNAMIC_Y0,GL30_MENU_DYNAMIC_Y1);
     if(menu_full_refresh!=0U) --menu_full_refresh;
-    else if(menu_label_refresh!=0U) --menu_label_refresh;
 
     /* This policy is consumed immediately if the same KK_UI_Update submits
      * and swaps buffers after CustomOnDraw. It therefore prepares the next
      * draw buffer, not the frame just rendered. */
     if(menu_full_refresh!=0U) OLED_SetClearRows(0U,OLED_GetHeight());
-    else if(menu_label_refresh!=0U) OLED_SetClearRows(GL30_MENU_DYNAMIC_Y0,GL30_MENU_LABEL_Y1);
     else OLED_SetClearRows(GL30_MENU_DYNAMIC_Y0,GL30_MENU_DYNAMIC_Y1);
+#endif
 }
-static bool sample_input(uint32_t now_ms) {
+static bool advance_input_time(uint32_t now_ms) {
     if(!initialized || now_ms-state.now_ms>INT32_MAX) return false;
     gl30_phase old_phase=state.phase;
     int old_endstop=state.endstop;
+    int old_slide=state.settings_slide_q8;
     float old_menu_visual=state.menu_visual;
+    bool old_alarm=state.alarm_ringing;
+    bool old_weather=state.weather_valid;
+    bool old_touch=state.touch_feedback;
     uint64_t old_second=state.elapsed_ms/1000;
     uint32_t old_remaining_second=(state.remaining_ms+999)/1000;
     gl30_model_tick(&state,now_ms);
-    if(old_phase!=state.phase || old_endstop!=state.endstop ||
-       (state.page==GL30_MENU && old_menu_visual!=state.menu_visual) ||
-       ((state.page==GL30_HOME || (state.page==GL30_APP && state.app==GL30_CALENDAR)) &&
-        old_second!=state.elapsed_ms/1000) ||
-       (state.page==GL30_HOME && old_remaining_second!=(state.remaining_ms+999)/1000))
+    if(!state.alarm_ringing &&
+       (old_phase!=state.phase || old_endstop!=state.endstop || old_slide!=state.settings_slide_q8 ||
+        (state.page==GL30_MENU && old_menu_visual!=state.menu_visual) ||
+        ((state.page==GL30_HOME || (state.page==GL30_APP && state.app==GL30_CALENDAR)) &&
+         old_second!=state.elapsed_ms/1000) ||
+        (state.page==GL30_HOME && old_remaining_second!=(state.remaining_ms+999)/1000) ||
+        (state.page==GL30_APP && state.app==GL30_WEATHER && old_weather!=state.weather_valid) ||
+        old_touch!=state.touch_feedback))
         redraw=true;
+    if(!old_alarm && state.alarm_ringing) {
+        gl30_gesture_init(&gesture,raw_button,now_ms);
+        rotation_queue=0; touch_consumed=touch_down; redraw=true;
+    }
     if(old_phase==GL30_RUNNING && state.phase==GL30_DONE) {
         gl30_gesture_cancel(&gesture); rotation_queue=0;
     }
+    return true;
+}
+static void dispatch_input(uint32_t now_ms) {
     /* Drain each input event in timestamp order before a later click can
      * change pages. Rendering is scheduled separately from input sampling. */
     if(rotation_queue) {
@@ -171,16 +168,20 @@ static bool sample_input(uint32_t now_ms) {
         rotation_queue=0; redraw=true;
     }
     int event=gl30_gesture_sample(&gesture,raw_button,now_ms);
+    if(state.alarm_ringing) return;
     if(event==GL30_GESTURE_SINGLE) gl30_model_primary(&state);
     if(event==GL30_GESTURE_DOUBLE) gl30_model_back(&state);
     if(event==GL30_GESTURE_LONG) gl30_model_quick_settings(&state);
     if(event==GL30_GESTURE_SINGLE || event==GL30_GESTURE_DOUBLE || event==GL30_GESTURE_LONG) redraw=true;
-    return true;
 }
-void gl30_demo_sample(uint32_t now_ms) { (void)sample_input(now_ms); }
+void gl30_demo_sample(uint32_t now_ms) {
+    if(advance_input_time(now_ms)) dispatch_input(now_ms);
+}
 bool gl30_demo_animation_active(void) {
+    if(state.off || state.alarm_ringing) return false;
     return (state.page==GL30_MENU && state.menu_animating) || (state.page==GL30_APP &&
-        ((state.app==GL30_TIMER && state.phase==GL30_RUNNING) ||
+        ((state.app==GL30_SETTINGS && state.settings_slide_q8!=0) ||
+         (state.app==GL30_TIMER && state.phase==GL30_RUNNING) ||
          (state.app==GL30_STOPWATCH && state.stopwatch_running) ||
          (state.app==GL30_LIGHTING && state.light_effect>=2) ||
          (state.app==GL30_SETTINGS && state.settings_page==GL30_SETTINGS_LIGHT && state.light_effect>=2)));
@@ -208,15 +209,15 @@ void gl30_demo_render(uint32_t now_ms) {
     gl30_demo_service_display(now_ms);
     if(maintenance) return;
     if(display_error) return;
-    sync_ui_language();
-    gl30_model_view(&state,now_ms,&render_view);
-    prepare_menu_raster();
     if(display_off!=state.off) {
         OLED_Status result=OLED_SetPowerSave(state.off);
         if(result!=OLED_OK && result!=OLED_BUSY) display_error=result;
         else if(result==OLED_OK) { display_off=state.off; if(!display_off) KK_UI_Invalidate(); }
     }
     if(state.off) { rotation_queue=0; return; }
+    sync_ui_language();
+    gl30_model_view(&state,now_ms,&render_view);
+    prepare_menu_raster();
     if(last_contrast!=state.screen_brightness) {
         OLED_Status result=OLED_SetContrast((uint8_t)(state.screen_brightness*255/100));
         if(result==OLED_OK) last_contrast=state.screen_brightness;
@@ -243,6 +244,18 @@ void gl30_demo_motor_menu(uint32_t epoch,uint32_t session,int32_t q,float fracti
     if(gl30_model_motor_menu(&state,epoch,session,q,fraction,valid)) redraw=true;
     if(state.menu_index!=before) gl30_gesture_cancel(&gesture);
 }
+void gl30_demo_motor_dial(const gl30_dial_sample *sample,uint32_t now_ms) {
+    if(!initialized || now_ms-state.now_ms>INT32_MAX) return;
+    /* Settle countdown time before a physical edit, preserving the ordering
+     * between expiry, the captured angle, and the press in this event. */
+    if(sample->valid && !advance_input_time(now_ms)) return;
+    int menu_before=state.menu_index;
+    if(gl30_model_motor_dial(&state,sample)) {
+        redraw=true;
+        if(state.page!=GL30_MENU || state.menu_index!=menu_before)
+            gl30_gesture_cancel(&gesture);
+    }
+}
 void gl30_demo_motor_feedback(gl30_motor_feedback_state motor_state,uint32_t fault_bits) {
     if(!initialized) return;
     if((unsigned)motor_state>GL30_MOTOR_INVALID) motor_state=GL30_MOTOR_INVALID;
@@ -252,29 +265,47 @@ void gl30_demo_motor_feedback(gl30_motor_feedback_state motor_state,uint32_t fau
     known_dirty=true; KK_UI_Invalidate();
 }
 void gl30_demo_rotate(int16_t steps) {
-    if(!steps) return;
+    if(!steps || state.alarm_ringing) return;
     gl30_gesture_cancel(&gesture);
     int32_t total=(int32_t)rotation_queue+steps;
     rotation_queue=(int16_t)(total>32767?32767:total< -32768?-32768:total);
 }
+static void button_sample(bool pressed,uint32_t now_ms) {
+    if(state.alarm_ringing && pressed && !raw_button) {
+        gl30_model_primary(&state);
+        /* Consume the press and its eventual release, including a long hold. */
+        gl30_gesture_init(&gesture,true,now_ms);
+        redraw=true;
+    }
+    raw_button=pressed;
+    dispatch_input(now_ms);
+}
 void gl30_demo_button(bool pressed,uint32_t now_ms) {
-    if(!initialized || now_ms-state.now_ms>INT32_MAX) return;
+    if(!advance_input_time(now_ms)) return;
     /* Publish the new raw sample before testing the inclusive double window. */
-    raw_button=pressed; sample_input(now_ms);
+    button_sample(pressed,now_ms);
 }
 void gl30_demo_cancel_input(void) {
-    raw_button=false; rotation_queue=0; touch_down=false; touch_drag=false;
+    raw_button=false; rotation_queue=0; touch_down=false; touch_drag=false; touch_consumed=false;
+    if(state.touch_feedback) { state.touch_feedback=false; redraw=true; }
     gl30_gesture_init(&gesture,false,state.now_ms);
 }
 void gl30_demo_touch(int16_t x,int16_t y,bool pressed,uint32_t now_ms) {
-    if(!initialized || now_ms-state.now_ms>INT32_MAX) return;
-    float angle=atan2f((float)x-233,233.0f-y)*57.2957795f;
+    if(!advance_input_time(now_ms)) return;
     if(pressed && !touch_down) {
-        touch_down=true; touch_drag=false; touch_angle=angle; touch_travel=0;
+        touch_down=true; touch_drag=false; touch_consumed=state.alarm_ringing;
+        touch_angle=atan2f((float)x-233,233.0f-y)*57.2957795f; touch_travel=0;
         touch_x=touch_origin_x=(float)x; touch_y=touch_origin_y=(float)y;
-        gl30_demo_button(true,now_ms); return;
+        if(!state.off && !touch_consumed && x>=0 && x<466 && y>=0 && y<466) {
+            state.touch_feedback=true;
+            state.touch_feedback_x=x; state.touch_feedback_y=y;
+            state.touch_feedback_started=now_ms;
+            redraw=true;
+        }
+        button_sample(true,now_ms); return;
     }
-    if(pressed && touch_down) {
+    if(pressed && !touch_consumed) {
+        float angle=atan2f((float)x-233,233.0f-y)*57.2957795f;
         float dx=x-touch_origin_x,dy=y-touch_origin_y;
         if(dx*dx+dy*dy>144) { touch_drag=true; gl30_gesture_cancel(&gesture); }
         if(touch_drag) {
@@ -293,12 +324,14 @@ void gl30_demo_touch(int16_t x,int16_t y,bool pressed,uint32_t now_ms) {
         }
         touch_x=(float)x; touch_y=(float)y; touch_angle=angle;
     } else if(!pressed && touch_down) {
-        touch_down=false; if(touch_drag) gl30_gesture_cancel(&gesture);
-        gl30_demo_button(false,now_ms);
+        touch_down=false; touch_consumed=false;
+        if(touch_drag) gl30_gesture_cancel(&gesture);
+        button_sample(false,now_ms); return;
     }
-    sample_input(now_ms);
+    dispatch_input(now_ms);
 }
 void gl30_demo_shortcut(int command) {
+    if(state.alarm_ringing) return;
     gl30_gesture_cancel(&gesture); rotation_queue=0;
     if(command==0) gl30_model_open(&state,GL30_TIMER);
     else if(command==1) gl30_model_open(&state,GL30_VOLUME);
@@ -312,6 +345,22 @@ void gl30_demo_shortcut(int command) {
 void gl30_demo_set_clock(uint64_t unix_seconds) {
     if(unix_seconds>4102444800ULL) return;
     state.epoch_seconds=unix_seconds; state.elapsed_ms=0; known_dirty=true; KK_UI_Invalidate();
+}
+void gl30_demo_host_volume(int value,bool muted) {
+    if(!initialized || !gl30_model_host_volume(&state,value,muted)) return;
+    if(state.page==GL30_APP && state.app==GL30_VOLUME && !state.alarm_ringing) redraw=true;
+}
+void gl30_demo_host_weather(int temp_tenths_c,int humidity,uint32_t now_ms) {
+    uint32_t age=state.now_ms-now_ms;
+    if(!initialized || temp_tenths_c< -800 || temp_tenths_c>700 || humidity<0 || humidity>100 ||
+       (age<=INT32_MAX && age>=GL30_WEATHER_MAX_AGE_MS) ||
+       (state.weather_valid && now_ms-state.weather_received_ms>INT32_MAX)) return;
+    bool changed=!state.weather_valid || temp_tenths_c!=state.weather_temp_tenths_c || humidity!=state.weather_humidity;
+    state.weather_valid=true;
+    state.weather_temp_tenths_c=temp_tenths_c;
+    state.weather_humidity=humidity;
+    state.weather_received_ms=now_ms;
+    if(changed && state.page==GL30_APP && state.app==GL30_WEATHER && !state.alarm_ringing) redraw=true;
 }
 void gl30_demo_set_fault(bool fault) {
     gl30_gesture_cancel(&gesture); gl30_model_fault(&state,fault); redraw=true;
@@ -351,6 +400,7 @@ void gl30_demo_get_frame_metrics(gl30_frame_metrics *out) {
     OLED_Metrics oled; OLED_GetMetrics(&oled); *out=frame_metrics;
     out->compare_us=(uint32_t)(oled.compare_us-frame_compare_baseline);
 }
+uint32_t gl30_demo_frame_count(void) { return metrics.frames; }
 void gl30_demo_get_metrics(gl30_demo_metrics *out) {
     if(!out) return;
     *out=metrics;
@@ -382,7 +432,9 @@ const char *gl30_demo_json(void) {
         "\"screen_brightness\":%d,\"language\":\"%s\",\"settings_page\":%d,\"settings_item\":%d,"
         "\"settings_function\":%d,\"settings_editing\":%s,"
         "\"timer_step_minutes\":%d,\"volume_step_percent\":%d,"
-        "\"stopwatch_show_centis\":%s,\"alarm_enabled\":%s,\"weather_fahrenheit\":%s,"
+        "\"stopwatch_show_centis\":%s,\"alarm_enabled\":%s,\"alarm_minute\":%d,\"alarm_ringing\":%s,"
+        "\"alarm_field\":%d,\"alarm_editing\":%s,\"weather_fahrenheit\":%s,\"weather_valid\":%s,"
+        "\"weather_temp_tenths_c\":%d,\"weather_humidity\":%d,"
         "\"feel_profile\":%d,\"calendar_monday_first\":%s,\"display_error\":%d,"
         "\"motor_state\":%d,\"motor_fault_bits\":%u,"
         "\"clock_valid\":%s,\"clock_unix\":%llu,\"leds\":[%s]}",
@@ -394,7 +446,9 @@ const char *gl30_demo_json(void) {
         state.language==GL30_LANGUAGE_CHINESE?"zh":"en",
         state.settings_page,state.settings_item,state.settings_function,state.settings_editing?"true":"false",
         state.timer_step_minutes,state.volume_step_percent,state.stopwatch_show_centis?"true":"false",
-        state.alarm_enabled?"true":"false",state.weather_fahrenheit?"true":"false",state.feel_profile,
+        state.alarm_enabled?"true":"false",gl30_model_alarm_minute(&state),state.alarm_ringing?"true":"false",
+        state.alarm_field,state.alarm_editing?"true":"false",state.weather_fahrenheit?"true":"false",
+        state.weather_valid?"true":"false",state.weather_temp_tenths_c,state.weather_humidity,state.feel_profile,
         state.calendar_monday_first?"true":"false",display_error,
         state.motor_state,(unsigned)state.motor_fault_bits,
         state.epoch_seconds?"true":"false",

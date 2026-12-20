@@ -1,5 +1,6 @@
 /* Exercise the production console sampler and motor API against a tiny host SDK. */
 #include "fake_idf.h"
+#include "driver/gpio.h"
 #include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,12 +22,14 @@ static bool fake_write_saw_motor_and_display_claims;
 static uint64_t fake_store_write_token;
 
 static bool input_stop_test_motor_arm(uint64_t captured_stop_generation);
+static bool input_stop_test_motor_touch_click(const gl30_dial_sample *sample,uint64_t captured_stop_generation);
 static uint64_t input_stop_test_motor_maintenance_begin(void);
 static bool input_stop_test_motor_maintenance_claim(uint64_t token);
 static bool input_stop_test_motor_maintenance_held(uint64_t token);
 static void input_stop_test_motor_maintenance_end(uint64_t token);
 #define gl30_demo_cancel_input input_stop_test_demo_cancel_input
 #define gl30_motor_arm input_stop_test_motor_arm
+#define gl30_motor_touch_click input_stop_test_motor_touch_click
 #define gl30_motor_maintenance_begin input_stop_test_motor_maintenance_begin
 #define gl30_motor_maintenance_claim input_stop_test_motor_maintenance_claim
 #define gl30_motor_maintenance_held input_stop_test_motor_maintenance_held
@@ -36,6 +39,7 @@ static void input_stop_test_motor_maintenance_end(uint64_t token);
 #undef gl30_motor_maintenance_held
 #undef gl30_motor_maintenance_claim
 #undef gl30_motor_maintenance_begin
+#undef gl30_motor_touch_click
 #undef gl30_motor_arm
 #undef gl30_demo_cancel_input
 void gl30_demo_cancel_input(void);
@@ -47,12 +51,22 @@ static unsigned demo_cancel_calls;
 static unsigned app_arm_attempts;
 static uint64_t app_arm_tokens[4];
 static int64_t fake_now_us=1000000;
+static int64_t fake_notify_elapsed_us, fake_delay_elapsed_us;
+static uint32_t fake_notify_result;
+static BaseType_t fake_notify_clear;
+static TickType_t fake_notify_ticks, fake_delay_ticks;
+static unsigned fake_delay_calls;
 static uint8_t usb_input[96];
 static size_t usb_input_length;
+static bool fake_usb_connected=true;
 static bool force_overflow_on_queue_create;
 static bool run_input_task_once;
 static bool inside_input_task;
 static jmp_buf input_task_return;
+typedef struct { bool valid, pressed, queue_full; } fake_touch_sample;
+static const fake_touch_sample *fake_touch_samples;
+static size_t fake_touch_remaining;
+static unsigned app_touch_clicks, app_touch_enqueue_counts[2];
 static bool run_app_main_until_second_wait;
 static unsigned app_main_wait_count;
 static jmp_buf app_main_return;
@@ -81,6 +95,14 @@ bool input_stop_test_motor_arm(uint64_t captured_stop_generation)
         app_arm_tokens[app_arm_attempts]=captured_stop_generation;
     ++app_arm_attempts;
     return gl30_motor_arm(captured_stop_generation);
+}
+
+static bool input_stop_test_motor_touch_click(const gl30_dial_sample *sample,uint64_t captured_stop_generation)
+{
+    if (app_touch_clicks<sizeof(app_touch_enqueue_counts)/sizeof(app_touch_enqueue_counts[0]))
+        app_touch_enqueue_counts[app_touch_clicks]=queue.count;
+    ++app_touch_clicks;
+    return sample->valid && captured_stop_generation==arm_gate.stop_generation;
 }
 
 #define CHECK(condition) do { \
@@ -227,7 +249,6 @@ void vTaskDelete(TaskHandle_t handle) { (void)handle; }
 void xTaskNotifyGive(TaskHandle_t handle) { if(handle==s_ui_task) ++ui_notifies; }
 uint32_t ulTaskNotifyTake(BaseType_t clear,TickType_t ticks)
 {
-    (void)clear;(void)ticks;
     if (run_app_main_until_second_wait) {
         ++app_main_wait_count;
         if (app_main_wait_count==1u) {
@@ -239,14 +260,22 @@ uint32_t ulTaskNotifyTake(BaseType_t clear,TickType_t ticks)
         }
         longjmp(app_main_return,1);
     }
-    return 0;
+    fake_notify_clear=clear;
+    fake_notify_ticks=ticks;
+    fake_now_us+=fake_notify_elapsed_us;
+    return fake_notify_result;
 }
 TickType_t xTaskGetTickCount(void) { return 0; }
-void vTaskDelay(TickType_t ticks) { (void)ticks; }
+void vTaskDelay(TickType_t ticks)
+{
+    ++fake_delay_calls;
+    fake_delay_ticks=ticks;
+    fake_now_us+=fake_delay_elapsed_us;
+}
 void xTaskDelayUntil(TickType_t *wake,TickType_t increment)
 {
     *wake+=increment;
-    if (inside_input_task) longjmp(input_task_return,1);
+    if (inside_input_task && fake_touch_remaining==0u) longjmp(input_task_return,1);
 }
 UBaseType_t uxTaskGetStackHighWaterMark(TaskHandle_t handle) { (void)handle;return 0; }
 
@@ -275,6 +304,7 @@ int usb_serial_jtag_read_bytes(uint8_t *buffer,uint32_t length,TickType_t wait)
 esp_err_t usb_serial_jtag_driver_install(const usb_serial_jtag_driver_config_t *config)
 { (void)config;return ESP_OK; }
 bool usb_serial_jtag_is_driver_installed(void) { return true; }
+bool usb_serial_jtag_is_connected(void) { return fake_usb_connected; }
 void usb_serial_jtag_vfs_use_driver(void) { }
 const char *esp_err_to_name(esp_err_t error) { (void)error;return "fake"; }
 unsigned heap_caps_get_free_size(unsigned caps) { (void)caps;return 0; }
@@ -282,7 +312,19 @@ unsigned heap_caps_get_largest_free_block(unsigned caps) { (void)caps;return 0; 
 
 void gl30_board_get_stats(gl30_board_stats *out) { memset(out,0,sizeof(*out)); }
 bool gl30_board_touch_read(int16_t *x,int16_t *y,bool *pressed)
-{ *x=0;*y=0;*pressed=false;return false; }
+{
+    fake_touch_sample sample={0};
+    if (fake_touch_remaining!=0u) {
+        sample=*fake_touch_samples++;
+        --fake_touch_remaining;
+    }
+    if (sample.queue_full) {
+        queue.forced_full=true;
+        queue.release_forced_full_once=true;
+    }
+    *x=233; *y=100; *pressed=sample.pressed;
+    return sample.valid;
+}
 void gl30_display_trace_start(void) { }
 void gl30_display_trace_stop(void) { }
 void gl30_display_trace_dump(void) { }
@@ -290,9 +332,11 @@ bool gl30_display_trace_service(void) { return false; }
 
 static void reset_fixture(void)
 {
+    fake_gpio_1_level=1;
     memset(&queue,0,sizeof(queue)); queue.capacity=GL30_INPUT_QUEUE_SIZE;
     queue.item_size=sizeof(input_event);
     force_overflow_on_queue_create=false; run_input_task_once=false; inside_input_task=false;
+    fake_touch_samples=NULL; fake_touch_remaining=0u; app_touch_clicks=0u;
     run_app_main_until_second_wait=false; app_main_wait_count=0u;
     demo_cancel_calls=0u; app_arm_attempts=0u; queued_arm_count=0u;
     s_inputs=(QueueHandle_t)&queue; s_ui_task=(TaskHandle_t)0x22;
@@ -301,6 +345,10 @@ static void reset_fixture(void)
     s_console_arm_generation=0u; s_input_task=NULL; s_frame_timer=NULL;
     s_frame_deadline_drops=0u; s_last_idle_yield_us=0u;
     usb_input_length=0; ui_notifies=0; fake_now_us=1234000;
+    fake_usb_connected=true;
+    fake_notify_elapsed_us=fake_delay_elapsed_us=0;
+    fake_notify_result=0u; fake_notify_clear=pdFALSE;
+    fake_notify_ticks=fake_delay_ticks=0u; fake_delay_calls=0u;
     fake_begin_calls=fake_motor_claim_calls=fake_motor_end_calls=0u;
     fake_display_begin_calls=fake_display_end_calls=fake_store_write_calls=0u;
     fake_maintenance_token=UINT64_C(0xAABBCCDD11223344);
@@ -317,6 +365,9 @@ static void reset_fixture(void)
     status.control_ready=true; /* Existing console tests start in a healthy leased session. */
     gl30_esp_link_init(&link); gl30_menu_session_init(&session,17u);
     desired_menu=false; desired_epoch=0; desired_published_us=0; tx_sequence=0;
+    desired_dial=(gl30_dial_request){0}; desired_dial_live=false;
+    fault_gpio_configured=false; fault_gpio_low=false;
+    pending_touch=(motor_touch_request){0}; touch_sequence=0u;
 }
 
 static bool set_console_bytes(const char *text)
@@ -561,6 +612,43 @@ static bool full_queue_off_and_ordinary_overflow_stop_immediately(void)
     return true;
 }
 
+static bool sample_touch_sequence(const fake_touch_sample *samples,size_t count)
+{
+    CHECK(gl30_motor_arm(0u));
+    status.armed=true;
+    status.sample=(gl30_dial_sample){.mode=GL30_DIAL_MENU,.epoch=7u,.session=17u,
+        .valid=true,.received_us=(uint64_t)fake_now_us};
+    fake_touch_samples=samples;
+    fake_touch_remaining=count;
+    inside_input_task=true;
+    if (setjmp(input_task_return)==0) input_task(NULL);
+    inside_input_task=false;
+    fake_touch_samples=NULL;
+    CHECK(fake_touch_remaining==0u);
+    return true;
+}
+
+static bool touch_click_requires_a_release_and_an_enqueued_press(void)
+{
+    reset_fixture();
+    const fake_touch_sample taps[]={
+        {.valid=true}, {.valid=true,.pressed=true}, {.valid=true,.pressed=true},
+        {0}, {.valid=true,.pressed=true}, {.valid=true}, {.valid=true,.pressed=true}
+    };
+    CHECK(sample_touch_sequence(taps,sizeof(taps)/sizeof(taps[0])));
+    CHECK(queue.count==7u && app_touch_clicks==2u);
+    CHECK(app_touch_enqueue_counts[0]==2u && app_touch_enqueue_counts[1]==7u);
+
+    reset_fixture();
+    const fake_touch_sample overflow[]={
+        {.valid=true}, {.valid=true,.pressed=true,.queue_full=true}, {.valid=true,.pressed=true}
+    };
+    CHECK(sample_touch_sequence(overflow,sizeof(overflow)/sizeof(overflow[0])));
+    CHECK(queue.count==2u && s_input_stats.drops==1u && app_touch_clicks==0u);
+    CHECK(!arm_gate.arm_request && arm_gate.stop_generation==1u);
+    return true;
+}
+
 static bool parser_queue_handler_preserve_wide_arm_generation(void)
 {
     reset_fixture();
@@ -602,6 +690,65 @@ static bool actual_ui_pass_cleans_overflow_once_and_accepts_fresh_arm(void)
     return true;
 }
 
+static bool ui_blocking_wait_restarts_yield_interval(void)
+{
+    reset_fixture();
+    const uint64_t last_yield_us=(uint64_t)fake_now_us;
+    s_last_idle_yield_us=last_yield_us;
+    fake_now_us+=100000;
+    fake_notify_result=1u;
+    fake_notify_elapsed_us=999;
+    ui_wait_for_event(portMAX_DELAY);
+    CHECK(s_last_idle_yield_us==last_yield_us);
+
+    fake_notify_elapsed_us=1000;
+    ui_wait_for_event(portMAX_DELAY);
+    CHECK(fake_notify_clear==pdTRUE && fake_notify_ticks==portMAX_DELAY);
+    CHECK(s_last_idle_yield_us==(uint64_t)fake_now_us);
+    ui_yield_if_needed(false);
+    CHECK(fake_delay_calls==0u);
+
+    fake_notify_result=0u; /* The fallback wait timed out. */
+    ui_wait_for_event(1u);
+    CHECK(fake_notify_ticks==1u);
+    CHECK(s_last_idle_yield_us==(uint64_t)fake_now_us);
+    ui_yield_if_needed(false);
+    CHECK(fake_delay_calls==0u);
+    return true;
+}
+
+static bool ui_immediate_notifications_do_not_defer_yield(void)
+{
+    reset_fixture();
+    const uint64_t last_yield_us=(uint64_t)fake_now_us;
+    s_last_idle_yield_us=last_yield_us;
+    fake_notify_result=1u;
+    fake_delay_elapsed_us=1000;
+
+    fake_now_us+=99999;
+    ui_wait_for_event(portMAX_DELAY);
+    ui_yield_if_needed(false);
+    CHECK(fake_delay_calls==0u && s_last_idle_yield_us==last_yield_us);
+
+    ++fake_now_us;
+    ui_wait_for_event(portMAX_DELAY);
+    ui_yield_if_needed(false);
+    CHECK(fake_delay_calls==1u && fake_delay_ticks==1u);
+    CHECK(s_last_idle_yield_us==(uint64_t)fake_now_us);
+    return true;
+}
+
+static bool ui_trace_export_forces_yield(void)
+{
+    reset_fixture();
+    s_last_idle_yield_us=(uint64_t)fake_now_us;
+    fake_delay_elapsed_us=1000;
+    ui_yield_if_needed(true);
+    CHECK(fake_delay_calls==1u && fake_delay_ticks==1u);
+    CHECK(s_last_idle_yield_us==(uint64_t)fake_now_us);
+    return true;
+}
+
 int main(void)
 {
     if (!preferences_noop_debounce_and_absent_partners_do_not_write()) return 1;
@@ -612,8 +759,12 @@ int main(void)
     if (!off_fences_queued_arm_and_allows_new_token()) return 1;
     if (!split_arm_line_keeps_the_first_byte_generation()) return 1;
     if (!full_queue_off_and_ordinary_overflow_stop_immediately()) return 1;
+    if (!touch_click_requires_a_release_and_an_enqueued_press()) return 1;
     if (!parser_queue_handler_preserve_wide_arm_generation()) return 1;
     if (!actual_ui_pass_cleans_overflow_once_and_accepts_fresh_arm()) return 1;
+    if (!ui_blocking_wait_restarts_yield_interval()) return 1;
+    if (!ui_immediate_notifications_do_not_defer_yield()) return 1;
+    if (!ui_trace_export_forces_yield()) return 1;
     printf("input stop production-path: %u checks passed\n",checks);
     return 0;
 }

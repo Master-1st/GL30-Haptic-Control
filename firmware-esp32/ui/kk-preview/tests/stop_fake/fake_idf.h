@@ -118,6 +118,7 @@ int uart_tx_chars(uart_port_t port, const char *buffer, uint32_t length);
 int usb_serial_jtag_read_bytes(uint8_t *buffer, uint32_t length, TickType_t wait_ticks);
 esp_err_t usb_serial_jtag_driver_install(const usb_serial_jtag_driver_config_t *config);
 bool usb_serial_jtag_is_driver_installed(void);
+bool usb_serial_jtag_is_connected(void);
 void usb_serial_jtag_vfs_use_driver(void);
 const char *esp_err_to_name(esp_err_t error);
 unsigned heap_caps_get_free_size(unsigned capabilities);

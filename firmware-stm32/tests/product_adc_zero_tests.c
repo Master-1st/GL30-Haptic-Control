@@ -6,6 +6,7 @@
 #include "../config/board_config.h"
 #include "../control/current_zero.h"
 #include "../control/foc.h"
+#include "../drivers/drv8316.h"
 #include "../safety/safety_supervisor.h"
 #include "../trace/trace_buffer.h"
 
@@ -21,10 +22,11 @@
 #define GPIOB 2
 #define GPIOC 3
 #define TIM1 1
+#define LL_GPIO_PIN_12 (1u << 12)
 #define DRV8316_NSLEEP_GPIO_Port GPIOA
 #define DRV8316_NSLEEP_Pin (1u << 12)
 #define DRV8316_DRVOFF_GPIO_Port GPIOA
-#define DRV8316_DRVOFF_Pin (1u << 8)
+#define DRV8316_DRVOFF_Pin (1u << 3)
 #define MOTOR_PWR_EN_GPIO_Port GPIOB
 #define MOTOR_PWR_EN_Pin (1u << 9)
 #define DWT (&fake_dwt)
@@ -34,6 +36,7 @@
 #define LL_GPIO_IsInputPinSet(port, pin) fake_gpio_input((port), (pin))
 #define LL_GPIO_IsOutputPinSet(port, pin) fake_gpio_output((port), (pin))
 #define LL_TIM_IsEnabledAllOutputs(timer) ((void)(timer), fake_moe_enabled)
+#define LL_TIM_IsActiveFlag_BRK(timer) ((void)(timer), fake_brk_active)
 
 typedef struct {
   volatile uint32_t CYCCNT;
@@ -50,6 +53,8 @@ static bool fake_motor_power_pad_high;
 static bool fake_drvoff_command_high;
 static bool fake_drvoff_pad_high;
 static bool fake_moe_enabled;
+static bool fake_brk_active;
+static bool fake_pb12_high;
 static bool fake_torque_allowed;
 static uint64_t fake_now_us;
 static uint32_t fake_primask;
@@ -58,6 +63,14 @@ static unsigned fake_safe_off_calls;
 static unsigned fake_fault_latches;
 static unsigned fake_trace_pushes;
 static unsigned fake_duty_calls;
+static unsigned fake_commit_calls;
+static bool fake_commit_succeeds;
+static bool fake_brk_on_commit_failure;
+static bool fake_pb12_low_on_commit_failure;
+static uint32_t fake_adc_read_cycles;
+static uint32_t fake_commit_cycles;
+static uint32_t fake_commit_cycle_start;
+static float fake_commit_duty[3];
 static unsigned fake_foc_zero_calls;
 static uint32_t fake_last_fault;
 
@@ -65,6 +78,8 @@ static gl30_safety_t g_safety;
 static gl30_foc_state_t g_foc;
 static gl30_current_zero_t g_current_zero;
 static volatile float g_vbus_v;
+static volatile uint16_t g_phase_adc_raw[3];
+static volatile uint16_t g_bus_adc_raw;
 static volatile uint16_t g_motor_temperature_raw;
 static volatile bool g_motor_temperature_sample_received;
 static volatile uint32_t g_control_progress;
@@ -110,12 +125,16 @@ static uint32_t LL_ADC_IsActiveFlag_JEOS(int adc) {
 }
 
 static uint32_t LL_ADC_INJ_ReadConversionData32(int adc, int rank) {
+  fake_dwt.CYCCNT += fake_adc_read_cycles;
   return adc_raw[adc][rank];
 }
 
 static void LL_ADC_ClearFlag_JEOS(int adc) { adc_jeos[adc] = false; }
 
 static bool fake_gpio_input(int port, int pin) {
+  if (port == GPIOB && pin == LL_GPIO_PIN_12) {
+    return fake_pb12_high;
+  }
   if (port == DRV8316_NSLEEP_GPIO_Port && pin == DRV8316_NSLEEP_Pin) {
     return fake_nsleep_pad_high;
   }
@@ -179,6 +198,22 @@ void gl30_drv8316_set_duty(float a, float b, float c) {
   (void)c;
   fake_duty_calls++;
 }
+bool gl30_drv8316_commit_pwm(float a, float b, float c, uint32_t cycle_start) {
+  fake_commit_calls++;
+  fake_commit_duty[0] = a;
+  fake_commit_duty[1] = b;
+  fake_commit_duty[2] = c;
+  fake_commit_cycle_start = cycle_start;
+  fake_dwt.CYCCNT += fake_commit_cycles;
+  if (!fake_commit_succeeds) {
+    fake_brk_active = fake_brk_on_commit_failure;
+    fake_pb12_high = !fake_pb12_low_on_commit_failure;
+    hardware_safe_state();
+    return false;
+  }
+  fake_duty_calls++;
+  return true;
+}
 void gl30_drv8316_safe_off(void) { hardware_safe_state(); }
 
 void gl30_foc_force_zero(gl30_foc_state_t *state) {
@@ -195,7 +230,8 @@ gl30_foc_output_t gl30_foc_current_tick(
   (void)vbus;
   (void)dt;
   (void)limit;
-  return (gl30_foc_output_t){.valid = true, .overcurrent = false};
+  return (gl30_foc_output_t){
+      .valid = true, .duty_a = 0.375f, .duty_b = 0.5f, .duty_c = 0.625f};
 }
 bool gl30_safety_torque_allowed(const gl30_safety_t *state) {
   (void)state;
@@ -242,6 +278,8 @@ static void reset_fixture(void) {
   fake_drvoff_command_high = true;
   fake_drvoff_pad_high = true;
   fake_moe_enabled = false;
+  fake_brk_active = false;
+  fake_pb12_high = true;
   fake_torque_allowed = false;
   fake_now_us = 0u;
   fake_primask = 0u;
@@ -250,6 +288,16 @@ static void reset_fixture(void) {
   fake_fault_latches = 0u;
   fake_trace_pushes = 0u;
   fake_duty_calls = 0u;
+  fake_commit_calls = 0u;
+  fake_commit_succeeds = true;
+  fake_brk_on_commit_failure = false;
+  fake_pb12_low_on_commit_failure = false;
+  fake_adc_read_cycles = 0u;
+  fake_commit_cycles = 0u;
+  fake_commit_cycle_start = 0u;
+  fake_commit_duty[0] = 0.0f;
+  fake_commit_duty[1] = 0.0f;
+  fake_commit_duty[2] = 0.0f;
   fake_foc_zero_calls = 0u;
   fake_last_fault = 0u;
   g_last_adc_sample_us = 0u;
@@ -260,6 +308,10 @@ static void reset_fixture(void) {
   g_foc = (gl30_foc_state_t){0};
   gl30_current_zero_reset(&g_current_zero);
   g_vbus_v = 0.0f;
+  g_phase_adc_raw[0] = 0u;
+  g_phase_adc_raw[1] = 0u;
+  g_phase_adc_raw[2] = 0u;
+  g_bus_adc_raw = 0u;
   g_motor_temperature_raw = 0u;
   g_motor_temperature_sample_received = false;
   g_control_progress = 0u;
@@ -526,6 +578,98 @@ static void test_bridge_activation_during_zero_is_emergency_fault(void) {
         "unexpected bridge activation is cleared by the emergency fake");
 }
 
+static void prepare_active_adc(bool torque_allowed) {
+  reset_fixture();
+  set_analog_ready();
+  g_current_zero.state = GL30_CURRENT_ZERO_READY;
+  g_power_stage = GL30_POWER_COMPLETE;
+  g_safety.startup_state = GL30_STARTUP_ACTIVE;
+  fake_torque_allowed = torque_allowed;
+  fake_moe_enabled = true;
+  fake_drvoff_command_high = false;
+  fake_drvoff_pad_high = false;
+  fake_dwt.CYCCNT = 1234u;
+  fake_adc_read_cycles = 3u;
+}
+
+static void test_active_adc_commits_neutral_and_foc_pwm(void) {
+  prepare_active_adc(false);
+  const uint32_t cycle_start = fake_dwt.CYCCNT;
+  run_adc_frame(2047u, 2050u, 2049u, 1500u, 2000u);
+  CHECK(fake_commit_calls == 1u && fake_duty_calls == 1u &&
+            fake_commit_cycle_start == cycle_start &&
+            fake_commit_duty[0] == 0.5f && fake_commit_duty[1] == 0.5f &&
+            fake_commit_duty[2] == 0.5f && g_safety.foc_deadline_count == 0u,
+        "an enabled bridge without torque commits a neutral frame using the ISR entry timestamp");
+  CHECK(g_phase_adc_raw[0] == 2047u && g_phase_adc_raw[1] == 2050u &&
+            g_phase_adc_raw[2] == 2049u && g_bus_adc_raw == 1500u,
+        "the ADC ISR publishes the raw three-phase and bus conversions");
+
+  prepare_active_adc(true);
+  run_adc_frame(2047u, 2050u, 2049u, 1500u, 2000u);
+  CHECK(fake_commit_calls == 1u && fake_duty_calls == 1u &&
+            fake_commit_cycle_start == cycle_start &&
+            fake_commit_duty[0] == 0.375f && fake_commit_duty[1] == 0.5f &&
+            fake_commit_duty[2] == 0.625f && g_safety.foc_deadline_count == 0u,
+        "the active FOC path commits the requested three duties using the ISR entry timestamp");
+}
+
+static void check_adc_commit_failure(bool torque_allowed, uint32_t commit_cycles) {
+  prepare_active_adc(torque_allowed);
+  fake_commit_succeeds = false;
+  fake_commit_cycles = commit_cycles;
+  run_adc_frame(2048u, 2048u, 2048u, 1500u, 2000u);
+  CHECK(fake_commit_calls == 1u && fake_duty_calls == 0u,
+        "failed guarded commit issues no other PWM duty update");
+  CHECK(g_safety.foc_deadline_count == 1u && fake_fault_latches == 1u &&
+            g_safety.fault_bits == GL30_FAULT_FOC_DEADLINE &&
+            fake_last_fault == GL30_FAULT_FOC_DEADLINE &&
+            g_power_stage == GL30_POWER_FAILED && !fake_moe_enabled &&
+            fake_drvoff_pad_high && !fake_motor_power_command_high,
+        "failed PWM commit latches and counts one deadline fault and powers down the bridge");
+
+  run_adc_frame(2048u, 2048u, 2048u, 1500u, 2000u);
+  CHECK(fake_commit_calls == 1u && fake_fault_latches == 1u &&
+            g_safety.foc_deadline_count == 1u,
+        "a subsequent ADC frame after the fault does not retry or count the failed commit");
+}
+
+static void test_adc_failed_pwm_commit_latches_deadline_once(void) {
+  check_adc_commit_failure(false, 0u);
+  check_adc_commit_failure(true, 0u);
+  check_adc_commit_failure(true, GL30_FOC_DEADLINE_CYCLES + 1u);
+}
+
+static void check_adc_hardware_fault_on_commit(bool torque_allowed,
+                                               bool latched_break,
+                                               bool pb12_low,
+                                               const char *message) {
+  prepare_active_adc(torque_allowed);
+  const uint32_t prior_deadline_misses = 2u;
+  g_safety.foc_deadline_count = prior_deadline_misses;
+  fake_commit_succeeds = false;
+  fake_commit_cycles = GL30_FOC_DEADLINE_CYCLES + 1u;
+  fake_brk_on_commit_failure = latched_break;
+  fake_pb12_low_on_commit_failure = pb12_low;
+  run_adc_frame(2048u, 2048u, 2048u, 1500u, 2000u);
+  CHECK(fake_commit_calls == 1u && fake_duty_calls == 0u &&
+            fake_fault_latches == 1u &&
+            g_safety.fault_bits == GL30_FAULT_HARDWARE_BKIN &&
+            fake_last_fault == GL30_FAULT_HARDWARE_BKIN &&
+            g_safety.foc_deadline_count == prior_deadline_misses &&
+            g_power_stage == GL30_POWER_FAILED && !fake_moe_enabled,
+        message);
+}
+
+static void test_adc_hardware_fault_takes_priority_over_commit_deadline(void) {
+  check_adc_hardware_fault_on_commit(
+      false, true, false,
+      "TIM1 BRK on neutral commit failure latches BKIN without counting a deadline");
+  check_adc_hardware_fault_on_commit(
+      true, false, true,
+      "PB12 low on FOC commit failure latches BKIN without counting a deadline");
+}
+
 int main(void) {
   test_zero_requires_power_and_driver();
   test_gpio_pad_levels_qualify_power();
@@ -537,6 +681,9 @@ int main(void) {
   test_pending_reset_after_irq_restore_cancels_ready_publish();
   test_originally_masked_primask_stays_masked();
   test_bridge_activation_during_zero_is_emergency_fault();
+  test_active_adc_commits_neutral_and_foc_pwm();
+  test_adc_failed_pwm_commit_latches_deadline_once();
+  test_adc_hardware_fault_takes_priority_over_commit_deadline();
   printf("product ADC zero: %u checks, %u failed\n", checks, failed);
   return failed == 0u ? 0 : 1;
 }

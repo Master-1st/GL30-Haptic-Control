@@ -31,6 +31,18 @@ bool as5048a_decode(uint16_t response, uint16_t *data)
   return true;
 }
 
+bool as5048a_decode_error(uint16_t response, uint8_t *error_bits)
+{
+  if (error_bits == NULL ||
+      (as5048a_response_faults(response) & AS5048A_RESPONSE_PARITY) != 0u) {
+    return false;
+  }
+  *error_bits = (uint8_t)(response & (AS5048A_ERROR_FRAMING |
+                                      AS5048A_ERROR_COMMAND |
+                                      AS5048A_ERROR_PARITY));
+  return true;
+}
+
 bool as5048a_diagnostics_ok(uint16_t diagnostics)
 {
   /* OCF=1, COF/COMP_LOW/COMP_HIGH=0; reject a bad magnetic field at bring-up. */

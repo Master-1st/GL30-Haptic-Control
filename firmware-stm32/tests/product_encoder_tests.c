@@ -6,6 +6,7 @@
 
 #define GL30_BUILD_ONLY 0
 #define __MAIN_H
+#define __CORTEX_M 4u
 #define SPI1 1u
 #define ENC_CS_MCU_GPIO_Port 2u
 #define ENC_CS_MCU_Pin 4u
@@ -24,6 +25,7 @@ typedef enum {
 } fake_spi_mode_t;
 
 static uint32_t g_primask;
+static uint32_t g_ipsr;
 static uint64_t g_fake_us;
 static uint64_t g_poll_started_us;
 static unsigned g_clock_calls;
@@ -49,8 +51,11 @@ static fake_spi_mode_t g_spi_mode;
 static unsigned g_jump_after_receive;
 static uint32_t g_jump_offset_us;
 static bool g_clock_jump_done;
+static bool g_preempt_on_transmit;
+static unsigned g_preempted_polls;
 
 static uint32_t __get_PRIMASK(void) { return g_primask; }
+static uint32_t __get_IPSR(void) { return g_ipsr; }
 static void __disable_irq(void) { g_primask = 1u; }
 static void __set_PRIMASK(uint32_t primask) { g_primask = primask; }
 
@@ -130,6 +135,13 @@ static void fake_spi_transmit(uint32_t spi, uint16_t word) {
   }
   ++g_tx_count;
   g_rx_ready = g_spi_mode != FAKE_SPI_RXNE_STUCK;
+  if (g_preempt_on_transmit) {
+    g_preempt_on_transmit = false;
+    ++g_preempted_polls;
+    g_ipsr = 70u; /* TIM6_DAC_IRQn + 16 */
+    gl30_factory_encoder_poll_4k();
+    g_ipsr = 0u;
+  }
 }
 
 static uint16_t fake_spi_receive(uint32_t spi) {
@@ -226,6 +238,7 @@ static uint16_t bad_parity(uint16_t reply) { return (uint16_t)(reply ^ 0x8000u);
 
 static void fake_reset(void) {
   g_primask = 0u;
+  g_ipsr = 0u;
   g_fake_us = 1000u;
   g_poll_started_us = 0u;
   g_clock_calls = 0u;
@@ -251,6 +264,8 @@ static void fake_reset(void) {
   g_jump_after_receive = 0u;
   g_jump_offset_us = 0u;
   g_clock_jump_done = false;
+  g_preempt_on_transmit = false;
+  g_preempted_polls = 0u;
 }
 
 static void begin_case(void) {
@@ -449,6 +464,141 @@ static void test_response_parity_and_sensor_errors(void) {
   CHECK(diag.raw_angle == angle && diag.raw_diagnostics == diagnostics &&
         diag.sensor_errors == 0u && diag.transport_errors == 0u,
         "both malformed words remain visible without unrelated error counts");
+}
+
+static void test_clear_error_waits_for_offline_context_and_a_new_sample(void) {
+  begin_case();
+  set_healthy_replies(1000u, 0x0100u);
+  (void)poll_encoder();
+  gl30_factory_encoder_sample_t good = {0};
+  gl30_factory_encoder_snapshot(&good);
+  CHECK(good.valid && good.sample_index == 1u,
+        "the recovery fixture starts with a valid angle");
+
+  set_replies(0u, make_reply(2000u, true), make_reply(0x0100u, false));
+  (void)poll_encoder();
+  const uint8_t error = AS5048A_ERROR_FRAMING | AS5048A_ERROR_PARITY;
+  const uint16_t error_reply = make_reply(error, true);
+  set_replies(bad_parity(make_reply(0x1234u, true)), error_reply, 0u);
+  gl30_factory_encoder_service_offline(false);
+  g_primask = 1u;
+  gl30_factory_encoder_service_offline(true);
+  CHECK(g_primask == 1u, "clear service preserves the caller's disabled PRIMASK");
+  g_primask = 0u;
+  g_ipsr = 70u;
+  gl30_factory_encoder_service_offline(true);
+  g_ipsr = 0u;
+  CHECK(g_tx_count == 0u,
+        "clear service sends nothing with the bridge active, PRIMASK set, or in an IRQ");
+
+  g_preempt_on_transmit = true;
+  gl30_factory_encoder_service_offline(true);
+  CHECK(g_tx_count == 2u && g_rx_count == 2u &&
+            g_tx_words[0] == 0x4001u && g_tx_words[1] == 0u,
+        "clear sends the AS5048A error-register read followed by NOP");
+  CHECK(g_preempted_polls == 1u && g_tx_while_irq_masked == 0u &&
+            g_delay_while_irq_masked == 0u && g_time_while_irq_masked == 0u &&
+            g_primask == 0u && g_cs_high && !g_bad_cs_pin,
+        "an interruptible clear retains exclusive SPI ownership during the TIM6 poll");
+
+  gl30_factory_encoder_sample_t sample = {0};
+  gl30_factory_encoder_diagnostics_t diag = {0};
+  snapshot_encoder(&sample, &diag);
+  CHECK(diag.error_clear_attempts == 1u && diag.error_clear_recoveries == 0u &&
+            diag.error_clear_faults == 0u && diag.raw_error == error_reply &&
+            diag.error_register_valid && diag.error_register == error,
+        "the pipelined clear response accepts parity-checked error bits with EF set");
+  CHECK(!sample.valid && sample.status == GL30_FACTORY_ENCODER_STATUS_INVALID &&
+            sample.sample_index == good.sample_index &&
+            sample.timestamp_us == good.timestamp_us && sample.angle_rad == good.angle_rad &&
+            diag.failed_samples == 1u,
+        "the clear keeps the invalid sample and last good angle until a fresh poll");
+  gl30_factory_encoder_service_offline(true);
+  CHECK(g_tx_count == 2u, "a second service call needs a new EF observation");
+
+  set_healthy_replies(3000u, 0x0100u);
+  const uint64_t started = poll_encoder();
+  snapshot_encoder(&sample, &diag);
+  CHECK(sample.valid && sample.sample_index == good.sample_index + 1u &&
+            sample.timestamp_us == started && diag.error_clear_recoveries == 1u,
+        "the first healthy angle and diagnostic poll restores encoder readiness");
+}
+
+static void test_clear_error_ignores_stale_or_corrupted_ef(void) {
+  begin_case();
+  const uint16_t ef = make_reply(1000u, true);
+  const uint16_t diagnostic = make_reply(0x0100u, false);
+  set_replies(ef, make_reply(1000u, false), diagnostic);
+  (void)poll_encoder();
+  gl30_factory_encoder_service_offline(true);
+  CHECK(g_tx_count == 3u, "an EF in the discarded pipeline word schedules no clear");
+
+  set_replies(0u, bad_parity(ef), diagnostic);
+  (void)poll_encoder();
+  gl30_factory_encoder_service_offline(true);
+  gl30_factory_encoder_sample_t sample = {0};
+  gl30_factory_encoder_diagnostics_t diag = {0};
+  snapshot_encoder(&sample, &diag);
+  CHECK(g_tx_count == 3u && diag.error_clear_attempts == 0u &&
+            !sample.valid && (diag.latest_faults & GL30_ENCODER_FAULT_PARITY) != 0u,
+        "an EF from a parity-corrupted angle is not actionable");
+}
+
+static void poll_with_diagnostic_ef(void) {
+  set_replies(0u, make_reply(1000u, false), make_reply(0x0100u, true));
+  (void)poll_encoder();
+}
+
+static void test_clear_error_enforces_deadline_and_retry_budget(void) {
+  begin_case();
+  poll_with_diagnostic_ef();
+  const uint16_t error_reply = make_reply(AS5048A_ERROR_COMMAND, true);
+  set_replies(0u, error_reply, 0u);
+  g_jump_after_receive = 1u;
+  g_jump_offset_us = GL30_ENCODER_SPI_TIMEOUT_US - 8u;
+  g_poll_started_us = g_fake_us + 1u;
+  gl30_factory_encoder_service_offline(true);
+  gl30_factory_encoder_sample_t sample = {0};
+  gl30_factory_encoder_diagnostics_t diag = {0};
+  snapshot_encoder(&sample, &diag);
+  CHECK(g_tx_count == 1u && g_cs_high && !sample.valid &&
+            diag.error_clear_attempts == 1u && !diag.error_register_valid &&
+            diag.error_clear_faults == (GL30_ENCODER_FAULT_TRANSPORT | GL30_ENCODER_FAULT_TIMEOUT),
+        "the clear read and NOP share one deadline, leaving no valid error bits after timeout");
+
+  poll_with_diagnostic_ef();
+  const uint16_t invalid_reply = bad_parity(error_reply);
+  set_replies(0u, invalid_reply, 0u);
+  gl30_factory_encoder_service_offline(true);
+  snapshot_encoder(&sample, &diag);
+  CHECK(g_tx_count == 2u && g_cs_high && !sample.valid &&
+            diag.error_clear_attempts == 2u && diag.raw_error == invalid_reply &&
+            !diag.error_register_valid && diag.error_clear_faults == GL30_ENCODER_FAULT_PARITY,
+        "a bad clear reply is retained for diagnosis and cannot validate the error register");
+
+  poll_with_diagnostic_ef();
+  set_replies(0u, error_reply, 0u);
+  gl30_factory_encoder_service_offline(true);
+  gl30_factory_encoder_diagnostics_snapshot(&diag);
+  CHECK(g_tx_count == 2u && diag.error_clear_attempts == 3u && diag.error_register_valid,
+        "a fresh diagnostic EF permits the third clear attempt");
+
+  poll_with_diagnostic_ef();
+  set_replies(0u, error_reply, 0u);
+  gl30_factory_encoder_service_offline(true);
+  snapshot_encoder(&sample, &diag);
+  CHECK(g_tx_count == 0u && !sample.valid && diag.error_clear_attempts == 3u,
+        "persistent EF cannot trigger a fourth clear attempt");
+
+  set_healthy_replies(2000u, 0x0100u);
+  (void)poll_encoder();
+  poll_with_diagnostic_ef();
+  set_replies(0u, error_reply, 0u);
+  gl30_factory_encoder_service_offline(true);
+  gl30_factory_encoder_diagnostics_snapshot(&diag);
+  CHECK(g_tx_count == 2u && diag.error_clear_attempts == 4u &&
+            diag.error_clear_recoveries == 1u,
+        "a healthy poll restores the budget for a later independent EF");
 }
 
 static void test_diagnostic_field_errors(void) {
@@ -662,6 +812,9 @@ static void test_fault_preserves_last_good_sample_and_recovers(void) {
 int main(void) {
   test_pipeline_snapshot_and_angle_boundaries();
   test_response_parity_and_sensor_errors();
+  test_clear_error_waits_for_offline_context_and_a_new_sample();
+  test_clear_error_ignores_stale_or_corrupted_ef();
+  test_clear_error_enforces_deadline_and_retry_budget();
   test_diagnostic_field_errors();
   test_transport_failures_are_bounded_and_release_cs();
   test_shared_deadline_and_final_reply_timeout();

@@ -61,6 +61,8 @@ typedef struct {
   bool haptic_transition_pending;
   uint16_t haptic_transition_ticks;
   float haptic_transition_from_nm;
+  uint16_t click_sequence, click_cooldown;
+  uint8_t click_ticks;
 
   gl30_haptic_command_t active_command;
   uint32_t last_command_nonce;

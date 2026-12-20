@@ -1,5 +1,6 @@
 /* Run the production motor owner once per fake notification. */
 #include "fake_idf.h"
+#include "driver/gpio.h"
 #include <setjmp.h>
 #include <limits.h>
 #include <stdio.h>
@@ -32,6 +33,7 @@ static size_t fake_tx_size;
 static unsigned fake_tx_count;
 static bool fake_tx_short_once;
 static bool fake_stop_on_tx_once;
+static float fake_encoder_velocity;
 static void (*fake_time_hook)(void);
 static void (*wait_tx_hook)(void);
 static bool wait_tx_hook_pending;
@@ -75,6 +77,7 @@ static void run_owner_poll(void)
 static void reset_fixture(void)
 {
     fake_now_us = 1000000;
+    fake_gpio_1_level = 1;
     notify_tokens = 0;
     fake_event_count = 0;
     fake_rx_size = 0;
@@ -85,6 +88,7 @@ static void reset_fixture(void)
     fake_tx_size = 0;
     fake_tx_count = 0;
     fake_tx_short_once = false;
+    fake_encoder_velocity = 0.0f;
     fake_time_hook = NULL;
     wait_tx_hook = NULL;
     wait_tx_hook_pending = false;
@@ -123,6 +127,12 @@ static void reset_fixture(void)
     session.command.leaseGeneration = lease_generation;
     desired_menu = false;
     desired_epoch = 0u;
+    desired_dial = (gl30_dial_request){0};
+    desired_dial_live = false;
+    fault_gpio_configured = false;
+    fault_gpio_low = false;
+    pending_touch = (motor_touch_request){0};
+    touch_sequence = 0u;
     desired_published_us = (uint64_t)fake_now_us;
     tx_sequence = 0u;
     events = (QueueHandle_t)fake_events;
@@ -144,7 +154,7 @@ static void append_fast_frame(uint32_t motor_state)
     gl30_motor_state_fast_t fast = {0};
     uint8_t payload[GL30_MOTOR_STATE_FAST_LEN];
     fast.angleRad = 0.25f;
-    fast.velocityRadPerSec = 0.0f;
+    fast.velocityRadPerSec = fake_encoder_velocity;
     fast.motorState = motor_state;
     fast.encoderStatus = 1u;
     CHECK(gl30_encode_motor_state_fast(&fast, payload, sizeof(payload)) == 0);
@@ -526,6 +536,139 @@ static bool health_loss_disarms_and_requires_a_fresh_owner_check(void)
     gl30_motor_snapshot(&snapshot);
     CHECK(!snapshot.armed);
     CHECK(snapshot.stop_generation == fresh_token + 1u);
+    return true;
+}
+
+static void prepare_confirmed_dial_menu(gl30_motor_status *snapshot)
+{
+    reset_fixture();
+    const gl30_dial_request dial = {.mode=GL30_DIAL_MENU, .epoch=7u};
+    gl30_motor_desire_dial(&dial);
+    queue_zero_ready_reply(session.command.commandNonce);
+    CHECK(gl30_motor_arm(0u));
+    run_owner_poll();
+    expect_last_command_zero();
+
+    fake_now_us += 1000;
+    queue_zero_ready_reply(session.command.commandNonce);
+    run_owner_poll();
+    expect_last_command_menu_torque();
+    fake_now_us += 1000;
+    queue_healthy_menu_reply();
+    run_owner_poll();
+    gl30_motor_snapshot(snapshot);
+    CHECK(snapshot->armed && snapshot->sample.valid);
+}
+
+static bool offline_dial_stop_sends_zero_before_lease_rediscovery(void)
+{
+    gl30_motor_status snapshot = {0};
+    prepare_confirmed_dial_menu(&snapshot);
+
+    const unsigned before_stop = fake_tx_count;
+    fake_now_us += GL30_MOTOR_FAST_FRESH_US;
+    gl30_motor_stop();
+    run_owner_poll();
+    CHECK(fake_tx_count == before_stop + 1u);
+    gl30_haptic_command_t stop = {0};
+    decode_last_command(&stop);
+    CHECK(gl30_menu_session_command_is_zero(&stop) && stop.leaseGeneration == lease_generation);
+    gl30_motor_snapshot(&snapshot);
+    CHECK(!snapshot.armed && !snapshot.sample.valid && snapshot.feedback.state == GL30_MOTOR_OFFLINE);
+
+    fake_now_us += 1000;
+    run_owner_poll();
+    expect_last_control_query();
+    return true;
+}
+
+static void assert_gpio1_fault(void)
+{
+    fake_gpio_1_level = 0;
+}
+
+static bool gpio1_interlock_sends_zero_and_requires_an_arm_after_release(void)
+{
+    gl30_motor_status active = {0}, blocked = {0}, released = {0};
+    prepare_confirmed_dial_menu(&active);
+    fault_gpio_configured = true;
+    CHECK(gl30_motor_touch_click(&active.sample, active.stop_generation));
+
+    wait_tx_hook = assert_gpio1_fault;
+    wait_tx_hook_pending = true;
+    fake_now_us += 1000;
+    queue_healthy_menu_reply();
+    run_owner_poll();
+    gl30_haptic_command_t stop = {0};
+    decode_last_command(&stop);
+    CHECK(gl30_menu_session_command_is_zero(&stop));
+    gl30_motor_snapshot(&blocked);
+    CHECK(blocked.gp1_configured && blocked.gp1_fault);
+    CHECK(!blocked.armed && !blocked.sample.valid);
+    CHECK(blocked.stop_generation != active.stop_generation);
+    CHECK(!gl30_motor_arm(blocked.stop_generation));
+
+    fake_gpio_1_level = 1;
+    gl30_motor_snapshot(&released);
+    CHECK(!released.gp1_fault && !released.armed && !released.sample.valid);
+    CHECK(released.stop_generation != blocked.stop_generation);
+    CHECK(!gl30_motor_arm(blocked.stop_generation));
+    CHECK(gl30_motor_arm(released.stop_generation));
+    fake_now_us += 1000;
+    queue_zero_ready_reply(stop.commandNonce);
+    run_owner_poll();
+    expect_last_command_zero(); /* The explicit re-arm awaits its own applied zero. */
+    return true;
+}
+
+static bool touch_click_is_one_current_stationary_wire_frame(void)
+{
+    gl30_motor_status active = {0};
+    prepare_confirmed_dial_menu(&active);
+    gl30_menu_sample stale = active.sample;
+    ++stale.session;
+    CHECK(!gl30_motor_touch_click(&stale, active.stop_generation));
+    CHECK(gl30_motor_touch_click(&active.sample, active.stop_generation));
+
+    fake_now_us += 1000;
+    queue_healthy_menu_reply();
+    run_owner_poll();
+    gl30_haptic_command_t wire = {0};
+    decode_last_command(&wire);
+    CHECK((wire.textureId & 0xffff0000u) == 0x474c0000u && (wire.textureId & 0xffffu) != 0u);
+    const uint32_t first_click = wire.textureId;
+    CHECK(wire.profileId == GL30_MENU_PROFILE_ID && wire.modeFlags == GL30_HAPTIC_DETENT);
+    CHECK(wire.commandNonce == active.sample.session && wire.leaseGeneration == active.lease_generation);
+
+    fake_now_us += 1000;
+    queue_healthy_menu_reply();
+    run_owner_poll();
+    decode_last_command(&wire);
+    CHECK(wire.textureId == 0u && wire.commandNonce == active.sample.session);
+
+    gl30_motor_snapshot(&active);
+    CHECK(gl30_motor_touch_click(&active.sample, active.stop_generation));
+    fake_encoder_velocity = 1.0f;
+    fake_now_us += 1000;
+    queue_healthy_menu_reply();
+    run_owner_poll();
+    decode_last_command(&wire);
+    CHECK(wire.textureId == 0u && wire.commandNonce == active.sample.session);
+    fake_encoder_velocity = 0.0f;
+    fake_now_us += 1000;
+    queue_healthy_menu_reply();
+    run_owner_poll();
+    decode_last_command(&wire);
+    CHECK(wire.textureId == 0u && wire.commandNonce == active.sample.session);
+
+    gl30_motor_snapshot(&active);
+    CHECK(gl30_motor_touch_click(&active.sample, active.stop_generation));
+    fake_now_us += 1000;
+    queue_healthy_menu_reply();
+    run_owner_poll();
+    decode_last_command(&wire);
+    CHECK((wire.textureId & 0xffff0000u) == 0x474c0000u && wire.textureId != first_click);
+    CHECK(wire.commandNonce == active.sample.session && wire.leaseGeneration == active.lease_generation);
     return true;
 }
 
@@ -1265,6 +1408,9 @@ int main(void)
     if (!stop_generation_fences_old_requests_and_wraps()) return 1;
     if (!stop_after_owner_take_sends_zero_and_keeps_stop_pending()) return 1;
     if (!health_loss_disarms_and_requires_a_fresh_owner_check()) return 1;
+    if (!offline_dial_stop_sends_zero_before_lease_rediscovery()) return 1;
+    if (!gpio1_interlock_sends_zero_and_requires_an_arm_after_release()) return 1;
+    if (!touch_click_is_one_current_stationary_wire_frame()) return 1;
     if (!uart_error_disarms_and_fences_the_captured_token()) return 1;
     if (!fifo_overflow_same_poll_disarms_and_recovers_with_fresh_token()) return 1;
     if (!startup_and_fault_feedback_revoke_arm_until_explicit_request()) return 1;

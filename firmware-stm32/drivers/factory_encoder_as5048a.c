@@ -15,6 +15,7 @@
 #define GL30_AS5048A_ANGLE_SCALE_RAD 0.0003834951969714103f
 #define GL30_AS5048A_MAX_STALE_RX_WORDS 4u
 #define GL30_AS5048A_CS_INTERVAL_US 1u
+#define GL30_AS5048A_MAX_CLEAR_ATTEMPTS 3u
 
 static volatile gl30_factory_encoder_sample_t g_factory_encoder_sample = {
     .angle_rad = 0.0f,
@@ -25,6 +26,12 @@ static volatile gl30_factory_encoder_sample_t g_factory_encoder_sample = {
 };
 
 static volatile gl30_factory_encoder_diagnostics_t g_factory_encoder_diag;
+
+#if !GL30_BUILD_ONLY
+static volatile bool g_encoder_clear_pending;
+static volatile bool g_encoder_clear_active;
+static volatile uint8_t g_encoder_clear_attempts_for_fault;
+#endif
 
 static uint32_t encoder_lock(void) {
 #if GL30_BUILD_ONLY
@@ -67,6 +74,12 @@ static void encoder_diagnostics_copy(
   out->last_duration_us = g_factory_encoder_diag.last_duration_us;
   out->raw_angle = g_factory_encoder_diag.raw_angle;
   out->raw_diagnostics = g_factory_encoder_diag.raw_diagnostics;
+  out->error_clear_attempts = g_factory_encoder_diag.error_clear_attempts;
+  out->error_clear_recoveries = g_factory_encoder_diag.error_clear_recoveries;
+  out->error_clear_faults = g_factory_encoder_diag.error_clear_faults;
+  out->raw_error = g_factory_encoder_diag.raw_error;
+  out->error_register = g_factory_encoder_diag.error_register;
+  out->error_register_valid = g_factory_encoder_diag.error_register_valid;
   encoder_unlock(primask);
 }
 
@@ -89,6 +102,12 @@ static void encoder_publish(const gl30_factory_encoder_sample_t *sample,
   g_factory_encoder_diag.last_duration_us = diag->last_duration_us;
   g_factory_encoder_diag.raw_angle = diag->raw_angle;
   g_factory_encoder_diag.raw_diagnostics = diag->raw_diagnostics;
+  g_factory_encoder_diag.error_clear_attempts = diag->error_clear_attempts;
+  g_factory_encoder_diag.error_clear_recoveries = diag->error_clear_recoveries;
+  g_factory_encoder_diag.error_clear_faults = diag->error_clear_faults;
+  g_factory_encoder_diag.raw_error = diag->raw_error;
+  g_factory_encoder_diag.error_register = diag->error_register;
+  g_factory_encoder_diag.error_register_valid = diag->error_register_valid;
   encoder_unlock(primask);
 }
 
@@ -104,6 +123,9 @@ void gl30_factory_encoder_init(void) {
   encoder_publish(&sample, &diag);
 
 #if !GL30_BUILD_ONLY
+  g_encoder_clear_pending = false;
+  g_encoder_clear_active = false;
+  g_encoder_clear_attempts_for_fault = 0u;
   LL_GPIO_SetOutputPin(ENC_CS_MCU_GPIO_Port, ENC_CS_MCU_Pin);
   LL_SPI_SetRxFIFOThreshold(SPI1, LL_SPI_RX_FIFO_TH_HALF);
   LL_SPI_Enable(SPI1);
@@ -147,6 +169,16 @@ static bool encoder_drain_rx(uint64_t started_us, uint32_t *faults) {
     return false;
   }
   return true;
+}
+
+static bool encoder_spi_prepare(uint64_t started_us, uint32_t *faults) {
+  LL_GPIO_SetOutputPin(ENC_CS_MCU_GPIO_Port, ENC_CS_MCU_Pin);
+  if (!encoder_spi_check(started_us, faults)) {
+    return false;
+  }
+  gl30_timebase_delay_us(GL30_AS5048A_CS_INTERVAL_US);
+  return encoder_spi_check(started_us, faults) &&
+         encoder_drain_rx(started_us, faults);
 }
 
 static bool encoder_spi_transfer(uint64_t started_us, uint16_t tx_word,
@@ -209,7 +241,7 @@ fail:
   return false;
 }
 
-static void encoder_record_response_faults(uint16_t response,
+static bool encoder_record_response_faults(uint16_t response,
                                           uint32_t *faults) {
   const uint8_t response_faults = as5048a_response_faults(response);
   if ((response_faults & AS5048A_RESPONSE_PARITY) != 0u) {
@@ -218,21 +250,79 @@ static void encoder_record_response_faults(uint16_t response,
   if ((response_faults & AS5048A_RESPONSE_EF) != 0u) {
     *faults |= GL30_ENCODER_FAULT_SENSOR;
   }
+  return response_faults == AS5048A_RESPONSE_EF;
 }
-#endif
 
-#if !GL30_BUILD_ONLY
 static uint32_t encoder_elapsed_us(uint64_t started_us) {
   const uint64_t elapsed_us = gl30_timebase_now_us() - started_us;
   return elapsed_us > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed_us;
 }
 #endif
 
+void gl30_factory_encoder_service_offline(bool bridge_off) {
+#if GL30_BUILD_ONLY
+  (void)bridge_off;
+#else
+  if (!bridge_off || !g_encoder_clear_pending) {
+    return;
+  }
+#if defined(__CORTEX_M)
+  if (__get_IPSR() != 0u) {
+    return;
+  }
+#endif
+
+  /* Main can claim SPI between TIM6 handlers. TIM6 skips polling while the
+   * claim is held so ADC and break interrupts can still preempt the transfer. */
+  uint32_t primask = encoder_lock();
+  if (primask != 0u || !g_encoder_clear_pending || g_encoder_clear_active) {
+    encoder_unlock(primask);
+    return;
+  }
+  g_encoder_clear_active = true;
+  g_encoder_clear_pending = false;
+  ++g_encoder_clear_attempts_for_fault;
+  encoder_unlock(primask);
+
+  const uint64_t started_us = gl30_timebase_now_us();
+  uint32_t faults = 0u;
+  uint16_t previous_response = 0u;
+  uint16_t raw_error = 0u;
+  uint8_t error_register = 0u;
+  bool received = false;
+  bool error_register_valid = false;
+  /* DS000298 Fig. 25: CLEAR clocks out an older response. The following
+   * NOP receives the error register, possibly with EF still set. */
+  if (encoder_spi_prepare(started_us, &faults) &&
+      encoder_spi_transfer(started_us, as5048a_read_command(AS5048A_REG_ERROR),
+                           &previous_response, &received, &faults) &&
+      encoder_spi_transfer(started_us, 0u, &raw_error, &received, &faults)) {
+    error_register_valid = as5048a_decode_error(raw_error, &error_register);
+    if (!error_register_valid) {
+      faults |= GL30_ENCODER_FAULT_PARITY;
+    }
+  }
+
+  primask = encoder_lock();
+  ++g_factory_encoder_diag.error_clear_attempts;
+  g_factory_encoder_diag.error_clear_faults = faults;
+  g_factory_encoder_diag.raw_error = raw_error;
+  g_factory_encoder_diag.error_register = error_register;
+  g_factory_encoder_diag.error_register_valid = error_register_valid;
+  g_encoder_clear_active = false;
+  encoder_unlock(primask);
+#endif
+}
+
 void gl30_factory_encoder_poll_4k(void) {
 #if GL30_BUILD_ONLY
   /* Host-only builds have no physical transport to sample. */
   return;
 #else
+  if (g_encoder_clear_active) {
+    return;
+  }
+
   const uint64_t started_us = gl30_timebase_now_us();
   uint32_t faults = 0u;
   uint16_t raw_angle = 0u;
@@ -242,6 +332,8 @@ void gl30_factory_encoder_poll_4k(void) {
   bool angle_received = false;
   bool diagnostics_received = false;
   bool diagnostics_decoded = false;
+  bool angle_ef = false;
+  bool diagnostics_ef = false;
 
   gl30_factory_encoder_sample_t sample;
   gl30_factory_encoder_diagnostics_t diag;
@@ -251,42 +343,37 @@ void gl30_factory_encoder_poll_4k(void) {
   diag.raw_angle = 0u;
   diag.raw_diagnostics = 0u;
 
-  LL_GPIO_SetOutputPin(ENC_CS_MCU_GPIO_Port, ENC_CS_MCU_Pin);
-  if (encoder_spi_check(started_us, &faults)) {
-    gl30_timebase_delay_us(GL30_AS5048A_CS_INTERVAL_US);
-    if (encoder_spi_check(started_us, &faults) &&
-        encoder_drain_rx(started_us, &faults)) {
-      const uint16_t commands[3] = {
-          as5048a_read_command(AS5048A_REG_ANGLE),
-          as5048a_read_command(AS5048A_REG_DIAG),
-          0u, /* AS5048A NOP: clock out the diagnostic-register response. */
-      };
-      for (uint32_t frame = 0u; frame < 3u; ++frame) {
-        uint16_t response = 0u;
-        bool received = false;
-        const bool transfer_ok = encoder_spi_transfer(
-            started_us, commands[frame], &response, &received, &faults);
-        if (frame == 1u && received) {
-          raw_angle = response;
-          angle_received = true;
-        } else if (frame == 2u && received) {
-          raw_diagnostics = response;
-          diagnostics_received = true;
-        }
-        if (!transfer_ok) {
-          break;
-        }
+  if (encoder_spi_prepare(started_us, &faults)) {
+    const uint16_t commands[3] = {
+        as5048a_read_command(AS5048A_REG_ANGLE),
+        as5048a_read_command(AS5048A_REG_DIAG),
+        0u, /* AS5048A NOP: clock out the diagnostic-register response. */
+    };
+    for (uint32_t frame = 0u; frame < 3u; ++frame) {
+      uint16_t response = 0u;
+      bool received = false;
+      const bool transfer_ok = encoder_spi_transfer(
+          started_us, commands[frame], &response, &received, &faults);
+      if (frame == 1u && received) {
+        raw_angle = response;
+        angle_received = true;
+      } else if (frame == 2u && received) {
+        raw_diagnostics = response;
+        diagnostics_received = true;
       }
-      (void)encoder_spi_check(started_us, &faults);
+      if (!transfer_ok) {
+        break;
+      }
     }
+    (void)encoder_spi_check(started_us, &faults);
   }
 
   if (angle_received) {
-    encoder_record_response_faults(raw_angle, &faults);
+    angle_ef = encoder_record_response_faults(raw_angle, &faults);
     (void)as5048a_decode(raw_angle, &angle_data);
   }
   if (diagnostics_received) {
-    encoder_record_response_faults(raw_diagnostics, &faults);
+    diagnostics_ef = encoder_record_response_faults(raw_diagnostics, &faults);
     diagnostics_decoded = as5048a_decode(raw_diagnostics, &diagnostics_data);
   }
   if (!angle_received || !diagnostics_received) {
@@ -306,7 +393,16 @@ void gl30_factory_encoder_poll_4k(void) {
   diag.raw_diagnostics = raw_diagnostics;
   diag.last_duration_us = encoder_elapsed_us(started_us);
 
+  /* A new, parity-checked EF observation is required for each attempt. */
+  g_encoder_clear_pending = (angle_ef || diagnostics_ef) &&
+      (faults & GL30_ENCODER_FAULT_TRANSPORT) == 0u &&
+      g_encoder_clear_attempts_for_fault < GL30_AS5048A_MAX_CLEAR_ATTEMPTS;
+
   if (faults == 0u) {
+    if (g_encoder_clear_attempts_for_fault != 0u) {
+      ++diag.error_clear_recoveries;
+      g_encoder_clear_attempts_for_fault = 0u;
+    }
     sample.angle_rad = (float)angle_data * GL30_AS5048A_ANGLE_SCALE_RAD;
     sample.timestamp_us = started_us;
     sample.status = GL30_FACTORY_ENCODER_STATUS_READY;

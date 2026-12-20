@@ -1,6 +1,7 @@
 #include "drv8316.h"
 
 #include <stddef.h>
+#include <math.h>
 
 #include "board_config.h"
 
@@ -50,9 +51,9 @@ static void safe_off_locked(void) {
   LL_GPIO_SetOutputPin(DRV8316_DRVOFF_GPIO_Port, DRV8316_DRVOFF_Pin);
   LL_TIM_DisableIT_BRK(TIM1);
   LL_TIM_DisableAllOutputs(TIM1);
-  LL_TIM_OC_SetCompareCH1(TIM1, GL30_TIM1_ARR / 2u);
-  LL_TIM_OC_SetCompareCH2(TIM1, GL30_TIM1_ARR / 2u);
-  LL_TIM_OC_SetCompareCH3(TIM1, GL30_TIM1_ARR / 2u);
+  LL_TIM_OC_SetCompareCH1(TIM1, (GL30_TIM1_ARR + 1u) / 2u);
+  LL_TIM_OC_SetCompareCH2(TIM1, (GL30_TIM1_ARR + 1u) / 2u);
+  LL_TIM_OC_SetCompareCH3(TIM1, (GL30_TIM1_ARR + 1u) / 2u);
 }
 
 static uint32_t power_generation_snapshot(void) {
@@ -851,15 +852,69 @@ void gl30_drv8316_invalidate_configuration(void) {
 #endif
 }
 
+#if !GL30_BUILD_ONLY
+static bool live_window(uint32_t start, uint32_t guard) {
+  return g_output_enabled && LL_TIM_IsEnabledAllOutputs(TIM1) &&
+      LL_TIM_IsActiveFlag_BRK(TIM1) == 0u &&
+      LL_GPIO_IsInputPinSet(GPIOB, LL_GPIO_PIN_12) &&
+      LL_TIM_IsEnabledUpdateEvent(TIM1) &&
+      LL_TIM_GetDirection(TIM1) == LL_TIM_COUNTERDIRECTION_DOWN &&
+      LL_TIM_GetCounter(TIM1) > guard &&
+      LL_TIM_GetDirection(TIM1) == LL_TIM_COUNTERDIRECTION_DOWN &&
+      DWT->CYCCNT - start < GL30_PWM_COMMIT_LIMIT_CYCLES;
+}
+#endif
+
+bool gl30_drv8316_commit_pwm(float a, float b, float c, uint32_t cycle_start) {
+#if GL30_BUILD_ONLY
+  (void)a; (void)b; (void)c; (void)cycle_start;
+  return false;
+#else
+  if (!isfinite(a) || !isfinite(b) || !isfinite(c)) {
+    gl30_drv8316_safe_off();
+    return false;
+  }
+  const uint32_t ca = duty_to_ccr(a);
+  const uint32_t cb = duty_to_ccr(b);
+  const uint32_t cc = duty_to_ccr(c);
+  const uint32_t primask = irq_save();
+  bool ok = live_window(cycle_start, GL30_PWM_COMMIT_GUARD_TICKS);
+  if (ok) {
+    /* No software writer can interleave. UDIS also prevents a hardware UEV
+     * from transferring a partial vector. Hardware BKIN remains operative.
+     * Never force UG here: retain the regular center-aligned timebase. */
+    LL_TIM_DisableUpdateEvent(TIM1);
+    LL_TIM_OC_SetCompareCH1(TIM1, ca);
+    LL_TIM_OC_SetCompareCH2(TIM1, cb);
+    LL_TIM_OC_SetCompareCH3(TIM1, cc);
+    LL_TIM_EnableUpdateEvent(TIM1);
+    ok = live_window(cycle_start, 0u);
+  }
+  if (!ok) {
+    safe_off_locked();
+  }
+  irq_restore(primask);
+  return ok;
+#endif
+}
+
 void gl30_drv8316_set_duty(float duty_a, float duty_b, float duty_c) {
 #if GL30_BUILD_ONLY
   (void)duty_a;
   (void)duty_b;
   (void)duty_c;
 #else
+  const uint32_t primask = irq_save();
+  if (g_output_enabled || LL_TIM_IsEnabledAllOutputs(TIM1) ||
+      !isfinite(duty_a) || !isfinite(duty_b) || !isfinite(duty_c)) {
+    safe_off_locked();
+    irq_restore(primask);
+    return;
+  }
   LL_TIM_OC_SetCompareCH1(TIM1, duty_to_ccr(duty_a));
   LL_TIM_OC_SetCompareCH2(TIM1, duty_to_ccr(duty_b));
   LL_TIM_OC_SetCompareCH3(TIM1, duty_to_ccr(duty_c));
+  irq_restore(primask);
 #endif
 }
 

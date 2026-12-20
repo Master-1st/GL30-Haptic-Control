@@ -1,6 +1,8 @@
 #include "gl30_motor.h"
 #include "gl30_motor_arm_gate.h"
+#include "foc.h"
 #include "safety_supervisor.h"
+#include "driver/gpio.h"
 #include "driver/uart.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -20,9 +22,21 @@ static gl30_esp_link_t link;
 static gl30_menu_session session;
 static gl30_motor_status status;
 static gl30_motor_arm_gate_t arm_gate;
+/* A R11 J6.5 open drain connects to Waveshare J1.5 (GPIO1/GP1). */
+static bool fault_gpio_configured,fault_gpio_low;
 static bool desired_menu;
+static bool desired_dial_live;
+static gl30_dial_request desired_dial;
 static uint32_t desired_epoch,tx_sequence;
 static uint64_t desired_published_us;
+typedef struct {
+    uint64_t requested_us,stop_generation;
+    uint32_t epoch,session;
+    gl30_dial_mode mode;
+    uint8_t feel;
+} motor_touch_request;
+static motor_touch_request pending_touch;
+static uint16_t touch_sequence;
 typedef enum {
     CONTROL_DISCOVER,CONTROL_STOP_OLD,CONTROL_RELEASE,
     CONTROL_ACQUIRE,CONTROL_FIRST_ZERO,CONTROL_RUNNING,CONTROL_HELD,CONTROL_FAILED
@@ -36,15 +50,41 @@ static gl30_control_lease_request_t control_request;
 static uint64_t maintenance_token,maintenance_sequence;
 static bool maintenance_claimed,maintenance_finish;
 
+/* Caller holds lock. Both edges invalidate queued ARM intents, including any
+ * line that started while the fault was asserted. A held low blocks ARM. */
+static void refresh_fault_locked(void) {
+    if(!fault_gpio_configured) return;
+    bool low=gpio_get_level(GPIO_NUM_1)==0;
+    if(low!=fault_gpio_low) {
+        fault_gpio_low=low;
+        gl30_motor_arm_gate_stop(&arm_gate);
+    }
+}
+
 void gl30_motor_desire_menu(bool active,uint32_t epoch) {
     uint64_t now=(uint64_t)esp_timer_get_time();
     portENTER_CRITICAL(&lock);
-    desired_menu=active; desired_epoch=epoch; desired_published_us=now;
+    if(desired_dial_live) {
+        desired_dial=(gl30_dial_request){.mode=active?GL30_DIAL_MENU:GL30_DIAL_NONE,
+            .epoch=epoch,.feel=desired_dial.feel,.blocked=desired_dial.blocked};
+    } else {
+        desired_menu=active; desired_epoch=epoch;
+    }
+    desired_published_us=now;
+    portEXIT_CRITICAL(&lock);
+}
+void gl30_motor_desire_dial(const gl30_dial_request *dial) {
+    uint64_t now=(uint64_t)esp_timer_get_time();
+    portENTER_CRITICAL(&lock);
+    if(dial->blocked && !desired_dial.blocked) gl30_motor_arm_gate_stop(&arm_gate);
+    desired_dial=*dial; desired_dial_live=true;
+    desired_published_us=now;
     portEXIT_CRITICAL(&lock);
 }
 bool gl30_motor_arm(uint64_t captured_stop_generation) {
     portENTER_CRITICAL(&lock);
-    bool accepted=status.control_ready &&
+    refresh_fault_locked();
+    bool accepted=status.control_ready && !desired_dial.blocked && !fault_gpio_low &&
         gl30_motor_arm_gate_arm(&arm_gate,captured_stop_generation);
     portEXIT_CRITICAL(&lock);
     return accepted;
@@ -96,14 +136,23 @@ void gl30_motor_snapshot(gl30_motor_status *out) {
     uint64_t published_stop_generation;
     uint64_t now_us;
     portENTER_CRITICAL(&lock);
+    refresh_fault_locked();
     *out=status;
     published_stop_generation=status.stop_generation;
     out->stop_generation=arm_gate.stop_generation;
     if(arm_gate.maintenance_active || arm_gate.arm_request || status.armed ||
        published_stop_generation!=arm_gate.stop_generation) out->zero_confirmed=false;
+    if(published_stop_generation!=arm_gate.stop_generation || !arm_gate.arm_request ||
+       arm_gate.maintenance_active) {
+        out->armed=false;
+        out->sample.valid=false;
+    }
     portEXIT_CRITICAL(&lock);
     now_us=(uint64_t)esp_timer_get_time();
     out->feedback=gl30_motor_feedback_current(out->feedback,now_us);
+    if(out->sample.valid &&
+       (now_us<out->sample.received_us || now_us-out->sample.received_us>=GL30_MOTOR_FAST_FRESH_US))
+        out->sample.valid=false;
     if(out->zero_confirmed &&
        (out->zero_sent_us==0u || out->zero_sent_us>now_us ||
         out->zero_feedback_us<out->zero_sent_us || now_us<out->zero_feedback_us ||
@@ -114,7 +163,19 @@ void gl30_motor_snapshot(gl30_motor_status *out) {
         out->zero_confirmed=false;
     }
     portENTER_CRITICAL(&lock);
+    refresh_fault_locked();
     out->stop_generation=arm_gate.stop_generation;
+    out->gp1_configured=fault_gpio_configured;
+    out->gp1_fault=fault_gpio_low;
+    if(out->gp1_fault) {
+        out->feedback.state=GL30_MOTOR_FAULT;
+        out->zero_confirmed=false;
+    }
+    if(published_stop_generation!=arm_gate.stop_generation || !arm_gate.arm_request ||
+       arm_gate.maintenance_active || out->gp1_fault) {
+        out->armed=false;
+        out->sample.valid=false;
+    }
     if(out->zero_confirmed &&
        (arm_gate.maintenance_active || arm_gate.arm_request || status.armed || !status.zero_confirmed ||
         status.stop_generation!=arm_gate.stop_generation ||
@@ -126,11 +187,70 @@ void gl30_motor_snapshot(gl30_motor_status *out) {
     }
     portEXIT_CRITICAL(&lock);
 }
+bool gl30_motor_sample_current(uint64_t captured_stop_generation) {
+    portENTER_CRITICAL(&lock);
+    refresh_fault_locked();
+    bool current=captured_stop_generation==arm_gate.stop_generation &&
+        status.stop_generation==arm_gate.stop_generation && arm_gate.arm_request &&
+        status.armed && !arm_gate.maintenance_active;
+    gl30_motor_feedback feedback=status.feedback;
+    portEXIT_CRITICAL(&lock);
+    feedback=gl30_motor_feedback_current(feedback,(uint64_t)esp_timer_get_time());
+    return current && (feedback.state==GL30_MOTOR_READY || feedback.state==GL30_MOTOR_ACTIVE);
+}
+static bool touch_dial_matches(const motor_touch_request *touch,const gl30_dial_sample *sample) {
+    return sample->valid && sample->mode==touch->mode && sample->epoch==touch->epoch &&
+        sample->session==touch->session;
+}
+static bool touch_intent_locked(const motor_touch_request *touch) {
+    return !fault_gpio_low && !arm_gate.maintenance_active && arm_gate.arm_request &&
+        arm_gate.stop_generation==touch->stop_generation && desired_dial_live && !desired_dial.blocked &&
+        desired_dial.mode==touch->mode && desired_dial.epoch==touch->epoch && desired_dial.feel==touch->feel;
+}
+bool gl30_motor_touch_click(const gl30_dial_sample *captured,uint64_t captured_stop_generation) {
+    if(!captured->valid || !captured->session ||
+       (captured->mode!=GL30_DIAL_MENU && captured->mode!=GL30_DIAL_VOLUME &&
+        captured->mode!=GL30_DIAL_TIMER_EDIT && captured->mode!=GL30_DIAL_ADJUST)) return false;
+    uint64_t now=(uint64_t)esp_timer_get_time();
+    if(now<captured->received_us || now-captured->received_us>=GL30_MOTOR_FAST_FRESH_US) return false;
+    portENTER_CRITICAL(&lock);
+    refresh_fault_locked();
+    const motor_touch_request touch={.requested_us=now,.stop_generation=captured_stop_generation,
+        .epoch=captured->epoch,.session=captured->session,.mode=captured->mode,.feel=desired_dial.feel};
+    bool accepted=pending_touch.requested_us==0 && touch_intent_locked(&touch) &&
+        status.control_ready && status.armed && status.stop_generation==captured_stop_generation &&
+        touch_dial_matches(&touch,&status.sample);
+    if(accepted) pending_touch=touch;
+    portEXIT_CRITICAL(&lock);
+    return accepted;
+}
+static bool touch_intent_current(const motor_touch_request *touch) {
+    portENTER_CRITICAL(&lock);
+    bool current=touch_intent_locked(touch);
+    portEXIT_CRITICAL(&lock);
+    uint64_t now=(uint64_t)esp_timer_get_time();
+    return current && now>=touch->requested_us && now-touch->requested_us<GL30_MOTOR_FAST_FRESH_US;
+}
+static uint32_t touch_texture(const motor_touch_request *touch,const gl30_dial_sample *sample) {
+    uint64_t now=(uint64_t)esp_timer_get_time();
+    if(touch->requested_us==0 || now<touch->requested_us ||
+       now-touch->requested_us>=GL30_MOTOR_FAST_FRESH_US ||
+       now<sample->received_us || now-sample->received_us>=GL30_MOTOR_FAST_FRESH_US ||
+       !touch_dial_matches(touch,sample) || !session.armed || !session.acknowledged ||
+       session.command.commandNonce!=touch->session ||
+       (session.command.modeFlags&GL30_HAPTIC_DETENT)==0u || session.command.userTorqueLimitNm<=0.0f ||
+       link.latest_fast.motorState!=GL30_STARTUP_ACTIVE ||
+       link.latest_haptic.motorState!=GL30_STARTUP_ACTIVE ||
+       !(fabsf(link.latest_fast.velocityRadPerSec)<1.0f) || !touch_intent_current(touch)) return 0;
+    if(++touch_sequence==0) ++touch_sequence;
+    return GL30_TOUCH_TEXTURE_TAG|touch_sequence;
+}
 static void wake(void *arg) { (void)arg; xTaskNotifyGive(task); }
 static bool apply_newer_stop(uint64_t *observed_stop_generation,
                              uint64_t *applied_stop_generation) {
     uint64_t live_stop_generation;
     portENTER_CRITICAL(&lock);
+    refresh_fault_locked();
     live_stop_generation=arm_gate.stop_generation;
     portEXIT_CRITICAL(&lock);
     if(live_stop_generation==*observed_stop_generation) return false;
@@ -170,6 +290,15 @@ static bool zero_echo(uint64_t now,uint64_t after,uint64_t generation,
 static void control_query(void) {
     control_request=(gl30_control_lease_request_t){.action=GL30_CONTROL_QUERY};
     control_transition(CONTROL_DISCOVER);
+}
+static void control_reset_receive(bool dial_live) {
+    uart_flush_input(port);
+    gl30_esp_link_init(&link);
+    owner_disarm();
+    /* With a known live generation, try its stop frame before rediscovery.
+     * If the peer is gone it will independently time out the lease. */
+    if(control!=CONTROL_HELD && !(dial_live && control==CONTROL_RUNNING && session.stop_pending))
+        control_query();
 }
 static void control_new_zero(void) {
     gl30_menu_session_stop(&session);
@@ -229,7 +358,7 @@ static bool control_send(gl30_motor_status *next,uint64_t now,bool request) {
         control_last_tx_us=at;
     } else {
         if(control_zero_sent_us==0) control_zero_sent_us=at;
-        record_zero_sent(next,at); gl30_menu_session_sent(&session);
+        record_zero_sent(next,at); gl30_menu_session_frame_sent(&session,at);
     }
     return true;
 }
@@ -241,11 +370,12 @@ static bool control_poll(gl30_motor_status *next,uint64_t now) {
     token=maintenance_token; finish=maintenance_finish;
     portEXIT_CRITICAL(&lock);
     if(control==CONTROL_RUNNING) {
-        if(link.has_haptic && now>=link.last_haptic_us &&
-           now-link.last_haptic_us<GL30_MOTOR_FAST_FRESH_US &&
-           (link.latest_haptic.leaseGeneration!=lease_generation ||
+        bool lease_fresh=link.has_haptic && now>=link.last_haptic_us &&
+            now-link.last_haptic_us<GL30_MOTOR_FAST_FRESH_US;
+        if((session.dial_published && !lease_fresh && !session.armed && !session.stop_pending) ||
+           (lease_fresh && (link.latest_haptic.leaseGeneration!=lease_generation ||
             (link.latest_haptic.status&(GL30_HAPTIC_STATE_CONTROL_RELEASED|
-                                      GL30_HAPTIC_STATE_CONTROL_WAITING_ZERO)))) {
+                                       GL30_HAPTIC_STATE_CONTROL_WAITING_ZERO))))) {
             owner_disarm(); control_query();
         } else if(token!=0) {
             control_new_zero(); control_transition(CONTROL_STOP_OLD);
@@ -338,14 +468,20 @@ static void run(void *arg) {
     for(;;) {
         ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
         uint64_t now=(uint64_t)esp_timer_get_time();
-        if(previous && now-previous>next.max_poll_us) next.max_poll_us=(uint32_t)(now-previous);
+        uint64_t poll_gap=previous && now>=previous?now-previous:0;
+        if(poll_gap>next.max_poll_us) next.max_poll_us=(uint32_t)poll_gap;
         previous=now;
-        bool want_menu,want_arm,change_arm;
+        bool want_menu,want_arm,change_arm,dial_live;
+        gl30_dial_request dial;
         uint32_t epoch;
         uint64_t poll_stop_generation;
         uint64_t published_us;
         gl30_motor_arm_gate_request_t arm_state;
         portENTER_CRITICAL(&lock);
+        refresh_fault_locked();
+        motor_touch_request touch=pending_touch;
+        pending_touch.requested_us=0;
+        dial=desired_dial; dial_live=desired_dial_live;
         want_menu=desired_menu; epoch=desired_epoch;
         published_us=desired_published_us;
         arm_state=gl30_motor_arm_gate_take(&arm_gate);
@@ -357,26 +493,24 @@ static void run(void *arg) {
             else session.armed=false;
             applied_stop_generation=poll_stop_generation;
         }
-        if(control==CONTROL_RUNNING)
-            gl30_menu_session_desire(&session,want_menu,epoch,published_us);
+        if(control==CONTROL_RUNNING) {
+            if(dial_live) gl30_menu_session_desire_dial(&session,&dial,published_us);
+            else gl30_menu_session_desire(&session,want_menu,epoch,published_us);
+        }
         uart_event_t event;
         while(xQueueReceive(events,&event,0)==pdTRUE) {
             if(event.type==UART_FIFO_OVF || event.type==UART_BUFFER_FULL ||
                event.type==UART_FRAME_ERR || event.type==UART_PARITY_ERR ||
                event.type==UART_BREAK || event.type==UART_DATA_BREAK) {
-                ++next.rx_errors; uart_flush_input(port);
-                gl30_esp_link_init(&link); owner_disarm();
-                if(control!=CONTROL_HELD) control_query();
+                ++next.rx_errors; control_reset_receive(dial_live);
                 change_arm=false;
             }
         }
         /* Bounded drain. An old RX backlog is unsafe as fresh angle evidence. */
         size_t buffered=0;
-        uart_get_buffered_data_len(port,&buffered);
-        if(buffered>2048) {
-            ++next.rx_errors; uart_flush_input(port); gl30_esp_link_init(&link);
-            owner_disarm(); change_arm=false;
-            if(control!=CONTROL_HELD) control_query();
+        if(uart_get_buffered_data_len(port,&buffered)!=ESP_OK || buffered>2048 ||
+           (dial_live && session.armed && poll_gap>=GL30_MOTOR_FAST_FRESH_US)) {
+            ++next.rx_errors; control_reset_receive(dial_live); change_arm=false;
         } else for(unsigned batch=0;batch<8;batch++) {
             int n=uart_read_bytes(port,bytes,sizeof(bytes),0);
             if(n<=0) break;
@@ -395,8 +529,15 @@ static void run(void *arg) {
             if(send) {
                 size_t length=0;
                 uint32_t sequence=tx_sequence++;
-                int error=gl30_esp_link_build_haptic_command_frame(&session.command,0,
+                /* Mutate only this submitted frame; subsequent heartbeats
+                 * and the applied profile identity stay free of the event. */
+                gl30_haptic_command_t outgoing=session.command;
+                outgoing.textureId=touch_texture(&touch,&next.sample);
+                int error=gl30_esp_link_build_haptic_command_frame(&outgoing,0,
                     sequence,now,frame,sizeof(frame),&length);
+                if(!error && outgoing.textureId && !touch_intent_current(&touch))
+                    error=gl30_esp_link_build_haptic_command_frame(&session.command,0,
+                        sequence,now,frame,sizeof(frame),&length);
                 if(!error && apply_newer_stop(&poll_stop_generation,&applied_stop_generation)) {
                     send=owner_session_step(now,&next.sample);
                     session.command.leaseGeneration=lease_generation;
@@ -408,15 +549,17 @@ static void run(void *arg) {
                         ++next.tx_errors; owner_disarm(); next.sample.valid=false;
                     } else {
                         ++next.tx_frames;
+                        uint64_t sent_us=(uint64_t)esp_timer_get_time();
                         if(gl30_menu_session_command_is_zero(&session.command) &&
                            session.command.commandNonce!=0u)
-                            record_zero_sent(&next,(uint64_t)esp_timer_get_time());
-                        gl30_menu_session_sent(&session);
+                            record_zero_sent(&next,sent_us);
+                        gl30_menu_session_frame_sent(&session,sent_us);
                     }
                 }
             }
         }
         (void)apply_newer_stop(&poll_stop_generation,&applied_stop_generation);
+        if(!session.armed) next.sample.valid=false;
         next.connected=gl30_esp_link_connected(&link,now);
         next.feedback=gl30_menu_session_feedback(&link,now);
         next.armed=session.armed;
@@ -440,6 +583,13 @@ static void run(void *arg) {
     }
 }
 bool gl30_motor_init(void) {
+    const gpio_config_t gp1={.pin_bit_mask=1ULL<<GPIO_NUM_1,.mode=GPIO_MODE_INPUT,
+        .pull_up_en=GPIO_PULLUP_ENABLE,.pull_down_en=GPIO_PULLDOWN_DISABLE,.intr_type=GPIO_INTR_DISABLE};
+    if(gpio_config(&gp1)!=ESP_OK) return false;
+    portENTER_CRITICAL(&lock);
+    fault_gpio_configured=true;
+    refresh_fault_locked();
+    portEXIT_CRITICAL(&lock);
     uart_config_t config={.baud_rate=5000000,.data_bits=UART_DATA_8_BITS,
         .parity=UART_PARITY_DISABLE,.stop_bits=UART_STOP_BITS_1,
         .flow_ctrl=UART_HW_FLOWCTRL_DISABLE,.source_clk=UART_SCLK_DEFAULT};

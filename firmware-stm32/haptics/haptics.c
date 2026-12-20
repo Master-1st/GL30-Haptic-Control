@@ -63,6 +63,7 @@ static bool detent_torque(gl30_foc_state_t *state, float *torque) {
 }
 
 void gl30_haptic_tick_2k(gl30_foc_state_t *state, bool torque_allowed) {
+  if (state != NULL && state->click_cooldown != 0u) --state->click_cooldown;
   if (state == NULL || !torque_allowed || !state->observer_initialized ||
       !isfinite(state->theta_unwrapped_rad) || !isfinite(state->velocity_rad_s) ||
       !isfinite(state->acceleration_rad_s2)) {
@@ -130,12 +131,18 @@ void gl30_haptic_tick_2k(gl30_foc_state_t *state, bool torque_allowed) {
     torque = state->haptic_transition_from_nm * old_weight + torque * (1.0f - old_weight);
     state->haptic_transition_ticks--;
   }
+  /* A short bipolar tap. The output is still clipped by the active profile. */
+  if (fabsf(state->velocity_rad_s) >= 1.0f) state->click_ticks = 0u;
+  if (state->click_ticks != 0u) {
+    torque += state->click_ticks > 8u ? 0.006f : -0.006f;
+    --state->click_ticks;
+  }
   /* A reduced user limit or safety stop always takes priority over continuity. */
   state->haptic_torque_nm = clampf(torque, -effective_limit, effective_limit);
   state->torque_command_nm = state->haptic_torque_nm;
   state->i_d_ref_a = 0.0f;
   state->i_q_ref_a = clampf(
-      state->torque_command_nm / GL30_MOTOR_KT_NM_PER_A,
+      GL30_PHASE_DIRECTION * state->torque_command_nm / GL30_MOTOR_KT_NM_PER_A,
       -GL30_CURRENT_SOFT_LIMIT_A,
       GL30_CURRENT_SOFT_LIMIT_A);
 }

@@ -35,10 +35,20 @@ typedef struct {
   uint32_t last_duration_us;
   uint16_t raw_angle;
   uint16_t raw_diagnostics;
+  uint32_t error_clear_attempts;
+  uint32_t error_clear_recoveries; /* First good 4 kHz sample after an attempt. */
+  uint32_t error_clear_faults;     /* Transport or parity faults from latest attempt. */
+  uint16_t raw_error;
+  uint8_t error_register;
+  bool error_register_valid;
 } gl30_factory_encoder_diagnostics_t;
 
 void gl30_factory_encoder_init(void);
 void gl30_factory_encoder_poll_4k(void);
+/* Foreground only, with interrupts enabled and the bridge confirmed off for
+ * the entire call. An accepted attempt uses the encoder SPI exclusively.
+ * A subsequent regular ANGLE/DIAG poll establishes sample readiness. */
+void gl30_factory_encoder_service_offline(bool bridge_off);
 /* Must be non-blocking and ISR-safe: copy the latest completed sample only. */
 void gl30_factory_encoder_snapshot(gl30_factory_encoder_sample_t *sample);
 void gl30_factory_encoder_diagnostics_snapshot(

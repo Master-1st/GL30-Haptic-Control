@@ -1,4 +1,4 @@
-/* GL30 AMOLED V7 product application.
+/* GL30 A-R11 product application (CubeMX base GL30_AMOLED_V7).
  *
  * CubeMX owns clock, pin and peripheral register initialization. This file
  * owns the application scheduler and the LL-only run-time control paths.
@@ -25,6 +25,9 @@
 #include "foc.h"
 #include "haptics.h"
 #include "ina228.h"
+#include "bq25798.h"
+#include "ll_i2c_bus.h"
+#include "phase_align.h"
 #include "safety_supervisor.h"
 #include "timebase.h"
 #include "trace_buffer.h"
@@ -79,6 +82,9 @@ static bool g_have_rx_sequence;
 /* ADC and foreground timeout checks share this state only under PRIMASK. */
 static gl30_current_zero_t g_current_zero;
 static volatile float g_vbus_v;
+static volatile uint16_t g_phase_adc_raw[3];
+static volatile uint16_t g_bus_adc_raw;
+volatile gl30_r10_diagnostics_t g_gl30_r10;
 static volatile float g_motor_temperature_c;
 static volatile uint16_t g_motor_temperature_raw;
 static volatile bool g_motor_temperature_sample_received;
@@ -105,6 +111,38 @@ static volatile bool g_trace_frozen;
 static uint64_t g_last_watchdog_refresh_us;
 static uint32_t g_last_watchdog_progress;
 static uint32_t g_last_watchdog_safety_progress;
+
+static gl30_bq_t g_bq;
+
+bool gl30_bq_read(uint8_t reg, uint8_t *data, uint8_t length) {
+  return gl30_ll_i2c_bus_mem_read_u8(I2C1, GL30_BQ_ADDRESS, reg, data, length);
+}
+
+bool gl30_bq_write(uint8_t reg, const uint8_t *data, uint8_t length) {
+  return gl30_ll_i2c_bus_mem_write_u8(I2C1, GL30_BQ_ADDRESS, reg, data, length);
+}
+
+static bool board_power_ready(void) {
+  return gl30_bq_ready(&g_bq, (uint32_t)gl30_timebase_now_us());
+}
+
+#if GL30_R11_CALIBRATE
+/* Only this image exposes a motion request. OpenOCD reads these 12 words
+ * without halting the CPU. The host owns request and heartbeat only. */
+typedef struct {
+  uint32_t magic, request, heartbeat, ready, stage, faults, uid[3];
+  float zero, direction;
+  uint32_t bridge_off;
+} align_box_t;
+_Static_assert(sizeof(align_box_t) == 48, "commissioning ABI");
+extern volatile align_box_t g_gl30_align_box;
+volatile align_box_t g_gl30_align_box;
+static gl30_align_t g_align;
+static gl30_foc_state_t g_align_foc;
+static volatile bool g_align_active;
+static volatile float g_align_voltage, g_align_field, g_align_id;
+static uint32_t g_align_token, g_align_fed;
+#endif
 
 static uint16_t saturate_u16(uint32_t value) {
   return (value > UINT16_MAX) ? UINT16_MAX : (uint16_t)value;
@@ -265,10 +303,21 @@ static void start_control_timers(void) {
   const uint32_t pwm_channels =
       LL_TIM_CHANNEL_CH1 | LL_TIM_CHANNEL_CH1N |
       LL_TIM_CHANNEL_CH2 | LL_TIM_CHANNEL_CH2N |
-      LL_TIM_CHANNEL_CH3 | LL_TIM_CHANNEL_CH3N |
-      LL_TIM_CHANNEL_CH4;
+      LL_TIM_CHANNEL_CH3 | LL_TIM_CHANNEL_CH3N;
 
   LL_TIM_DisableAllOutputs(TIM1);
+  /* R10 uses internal OC4REF -> TRGO2. U1.33 is intentionally unconnected. */
+  LL_GPIO_SetPinMode(GPIOA, LL_GPIO_PIN_11, LL_GPIO_MODE_ANALOG);
+  LL_TIM_EnableBreakInputSource(TIM1, LL_TIM_BREAK_INPUT_BKIN, LL_TIM_BKIN_SOURCE_BKIN);
+  if ((TIM1->AF1 & (TIM1_AF1_BKINE | TIM1_AF1_BKINP)) != TIM1_AF1_BKINE ||
+      (TIM1->BDTR & (TIM_BDTR_BKE | TIM_BDTR_BKP | TIM_BDTR_AOE | TIM_BDTR_MOE)) !=
+          TIM_BDTR_BKE ||
+      !LL_TIM_IsEnabledUpdateEvent(TIM1) ||
+      !LL_TIM_OC_IsEnabledPreload(TIM1, LL_TIM_CHANNEL_CH1) ||
+      !LL_TIM_OC_IsEnabledPreload(TIM1, LL_TIM_CHANNEL_CH2) ||
+      !LL_TIM_OC_IsEnabledPreload(TIM1, LL_TIM_CHANNEL_CH3)) {
+    latch_fault(GL30_FAULT_STARTUP);
+  }
   LL_TIM_DisableIT_BRK(TIM1);
   LL_TIM_ClearFlag_BRK(TIM1);
   LL_TIM_OC_SetCompareCH1(TIM1, (GL30_TIM1_ARR + 1u) / 2u);
@@ -634,7 +683,7 @@ static void process_pending_command(void) {
           LL_TIM_IsEnabledAllOutputs(TIM1) != 0u) {
         hardware_safe_state();
       }
-    } else if (encoder_ok && g_current_zero.state == GL30_CURRENT_ZERO_READY &&
+    } else if (encoder_ok && board_power_ready() && g_current_zero.state == GL30_CURRENT_ZERO_READY &&
         g_power_stage == GL30_POWER_COMPLETE && gl30_drv8316_startup_verified() &&
         g_arm_ready_since_us != 0u && received_us >= g_arm_ready_since_us) {
       gl30_safety_request_arm(&g_safety);
@@ -642,7 +691,7 @@ static void process_pending_command(void) {
       gl30_safety_disarm(&g_safety);
     }
   }
-  should_arm = accepted && encoder_ok &&
+  should_arm = !GL30_R10_LOGIC_ONLY && accepted && encoder_ok && board_power_ready() &&
                gl30_safety_torque_allowed(&g_safety) &&
                !gl30_drv8316_outputs_enabled();
   g_driver_arm_in_progress = should_arm;
@@ -974,7 +1023,7 @@ static void run_slow_sensors(uint64_t now_us) {
     g_last_ina_config_attempt_us = now_us;
     (void)gl30_ina228_configure();
   }
-  if (!gl30_veml7700_is_configured() &&
+  if (GL30_HAS_VEML7700 && !gl30_veml7700_is_configured() &&
       now_us - g_last_veml_config_attempt_us >= GL30_SENSOR_CONFIG_RETRY_US) {
     g_last_veml_config_attempt_us = now_us;
     (void)gl30_veml7700_configure();
@@ -991,7 +1040,7 @@ static void run_slow_sensors(uint64_t now_us) {
       g_power_monitor.valid = false;
     }
   }
-  if (gl30_veml7700_is_configured() &&
+  if (GL30_HAS_VEML7700 && gl30_veml7700_is_configured() &&
       (g_slow_sensor_tick_divider %
        (GL30_MONITOR_HZ / GL30_AMBIENT_LIGHT_HZ)) == 0u) {
     gl30_veml7700_sample_t sample = g_ambient_light;
@@ -1075,6 +1124,21 @@ static uint32_t power_startup_fault_locked(uint64_t now_us) {
 }
 
 static void run_power_startup(void) {
+  if (GL30_R10_LOGIC_ONLY) {
+    /* No VM preparation in the logic-only image, even with valid host commands. */
+    if (LL_GPIO_IsInputPinSet(MOTOR_PWR_EN_GPIO_Port, MOTOR_PWR_EN_Pin) ||
+        LL_GPIO_IsInputPinSet(DRV8316_NSLEEP_GPIO_Port, DRV8316_NSLEEP_Pin) ||
+        !LL_GPIO_IsInputPinSet(DRV8316_DRVOFF_GPIO_Port, DRV8316_DRVOFF_Pin) ||
+        LL_TIM_IsEnabledAllOutputs(TIM1) || gl30_drv8316_outputs_enabled()) {
+      latch_fault(GL30_FAULT_STARTUP);
+    }
+    return;
+  }
+  if (!board_power_ready()) {
+    if (g_power_stage != GL30_POWER_WAIT_LOGIC && g_power_stage != GL30_POWER_FAILED)
+      latch_fault(GL30_FAULT_VBUS);
+    return;
+  }
   bool configure = false;
   bool verify = false;
   uint32_t expected_off_generation = 0u;
@@ -1350,6 +1414,18 @@ void gl30_app_init(void) {
   hardware_safe_state();
   publish_fault_line(true);
   check_watchdog_reset();
+#if GL30_R11_CALIBRATE || defined(GL30_UNIT_UID0)
+  const volatile uint32_t *uid = (const volatile uint32_t *)UID_BASE;
+#if GL30_R11_CALIBRATE
+  for (unsigned i = 0u; i < 3u; ++i) g_gl30_align_box.uid[i] = uid[i];
+  g_gl30_align_box.magic = 0x474c3131u;
+#else
+  if (uid[0] != GL30_UNIT_UID0 || uid[1] != GL30_UNIT_UID1 || uid[2] != GL30_UNIT_UID2 ||
+      !isfinite(GL30_ELECTRICAL_ZERO_RAD) || fabsf(GL30_ELECTRICAL_ZERO_RAD) > 3.141593f ||
+      fabsf(GL30_PHASE_DIRECTION) != 1.0f)
+    latch_fault(GL30_FAULT_STARTUP);
+#endif
+#endif
   LL_IWDG_ReloadCounter(IWDG);
 
   if (!uart_dma_init() || !start_adc_sampling()) {
@@ -1361,7 +1437,7 @@ void gl30_app_init(void) {
   gl30_veml7700_init();
   (void)gl30_ina228_configure();
   LL_IWDG_ReloadCounter(IWDG);
-  (void)gl30_veml7700_configure();
+  if (GL30_HAS_VEML7700) (void)gl30_veml7700_configure();
   LL_IWDG_ReloadCounter(IWDG);
 
   /* Encoder health alone cannot qualify power preparation or electrical zero.
@@ -1373,14 +1449,171 @@ void gl30_app_init(void) {
   g_last_watchdog_refresh_us = gl30_timebase_now_us();
 }
 
+static void update_swd_snapshot(uint64_t now_us) {
+  gl30_factory_encoder_diagnostics_t enc;
+  gl30_factory_encoder_diagnostics_snapshot(&enc);
+  ++g_gl30_r10.seq;
+  g_gl30_r10.revision = GL30_PCB_REVISION;
+  g_gl30_r10.logic_only = GL30_R10_LOGIC_ONLY;
+  g_gl30_r10.electrical_zero_valid = GL30_ELECTRICAL_ZERO_VALID;
+  g_gl30_r10.time_us = now_us;
+  g_gl30_r10.encoder_samples = enc.successful_samples;
+  g_gl30_r10.encoder_faults = enc.latest_faults;
+  g_gl30_r10.encoder_angle_raw = enc.raw_angle;
+  g_gl30_r10.encoder_diag_raw = enc.raw_diagnostics;
+  g_gl30_r10.encoder_clears = enc.error_clear_attempts;
+  g_gl30_r10.encoder_recoveries = enc.error_clear_recoveries;
+  g_gl30_r10.encoder_clear_faults = enc.error_clear_faults;
+  g_gl30_r10.encoder_error_raw = enc.raw_error;
+  g_gl30_r10.encoder_error_valid = enc.error_register_valid;
+  g_gl30_r10.encoder_error = enc.error_register;
+  g_gl30_r10.bq_result = g_bq.result;
+  g_gl30_r10.bq_register = g_bq.reg;
+  g_gl30_r10.bq_fault = g_bq.fault;
+  g_gl30_r10.bq_status = ((uint32_t)g_bq.status[0] << 16) |
+                         ((uint32_t)g_bq.status[1] << 8) | g_bq.status[2];
+  g_gl30_r10.bq_sample_age_us = (uint32_t)now_us - g_bq.sampled;
+  g_gl30_r10.pd_input_mv = g_bq.input_mv;
+  g_gl30_r10.sys_mv = g_bq.system_mv;
+  g_gl30_r10.input_limit_ma = g_bq.limit_ma;
+  /* Bound interrupt masking to the ADC frame. Other fields are status samples. */
+  const uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  g_gl30_r10.adc_raw[0] = g_phase_adc_raw[0];
+  g_gl30_r10.adc_raw[1] = g_phase_adc_raw[1];
+  g_gl30_r10.adc_raw[2] = g_phase_adc_raw[2];
+  g_gl30_r10.adc_raw[3] = g_bus_adc_raw;
+  g_gl30_r10.adc_raw[4] = g_motor_temperature_raw;
+  g_gl30_r10.vbus_v = g_vbus_v;
+  g_gl30_r10.isr_cycles = g_last_isr_cycles;
+  if (mask == 0u) {
+    __enable_irq();
+  }
+  g_gl30_r10.motor_c = g_motor_temperature_c;
+  g_gl30_r10.faults = g_safety.fault_bits;
+  g_gl30_r10.warnings = g_safety.warning_bits;
+  g_gl30_r10.power_stage = g_power_stage;
+  g_gl30_r10.startup = g_safety.startup_state;
+  g_gl30_r10.zero_samples = g_current_zero.count;
+  for (unsigned i = 0u; i < 3u; ++i) {
+    g_gl30_r10.offsets[i] = g_current_zero.offset[i];
+  }
+  g_gl30_r10.missed_updates = g_safety.foc_deadline_count;
+  g_gl30_r10.pwm_moe = LL_TIM_IsEnabledAllOutputs(TIM1);
+  g_gl30_r10.bkin_high = LL_GPIO_IsInputPinSet(GPIOB, LL_GPIO_PIN_12);
+  g_gl30_r10.vm_request = LL_GPIO_IsInputPinSet(MOTOR_PWR_EN_GPIO_Port, MOTOR_PWR_EN_Pin);
+  g_gl30_r10.nsleep = LL_GPIO_IsInputPinSet(DRV8316_NSLEEP_GPIO_Port, DRV8316_NSLEEP_Pin);
+  g_gl30_r10.drvoff = LL_GPIO_IsInputPinSet(DRV8316_DRVOFF_GPIO_Port, DRV8316_DRVOFF_Pin);
+  ++g_gl30_r10.seq;
+}
+
+#if GL30_R11_CALIBRATE
+static bool alignment_permitted(void) {
+  return g_power_stage == GL30_POWER_COMPLETE &&
+         g_safety.startup_state == GL30_STARTUP_FOC_ALIGN &&
+         g_current_zero.state == GL30_CURRENT_ZERO_READY &&
+         !gl30_safety_fault_latched(&g_safety) && gl30_drv8316_startup_verified() &&
+         g_foc.observer_initialized && g_vbus_v >= GL30_VBUS_MIN_RUN_V &&
+         g_vbus_v < GL30_VBUS_WARN_V && g_motor_temperature_c < GL30_MOTOR_TEMP_WARN_C &&
+         board_power_ready() && encoder_is_healthy();
+}
+
+static bool bridge_is_off(void) {
+  return !gl30_drv8316_outputs_enabled() && !LL_TIM_IsEnabledAllOutputs(TIM1) &&
+         LL_GPIO_IsInputPinSet(DRV8316_DRVOFF_GPIO_Port, DRV8316_DRVOFF_Pin) &&
+         LL_GPIO_IsOutputPinSet(DRV8316_DRVOFF_GPIO_Port, DRV8316_DRVOFF_Pin);
+}
+
+static void service_alignment(void) {
+  const uint32_t request = g_gl30_align_box.request;
+  if (request != 0u) g_gl30_align_box.request = 0u;
+  const uint32_t token = g_gl30_align_box.heartbeat;
+  const bool eligible = g_align.stage == GL30_ALIGN_IDLE && bridge_is_off() &&
+      alignment_permitted() && fabsf(g_foc.velocity_rad_s) < 0.30f;
+  if (request == 0x414c4947u && eligible && g_gl30_align_box.ready && token != 0u) {
+    gl30_foc_init(&g_align_foc);
+    g_align_foc.observer_initialized = true;
+    g_gl30_align_box.ready = 0u;
+    g_driver_arm_in_progress = true;
+    const bool armed = gl30_drv8316_arm(gl30_drv8316_off_generation_snapshot());
+    __disable_irq();
+    g_driver_arm_in_progress = false;
+    const uint64_t now = gl30_timebase_now_us();
+    if (!armed || !alignment_permitted() || !adc_sample_is_fresh(now) ||
+        !gl30_drv8316_outputs_enabled() || !LL_TIM_IsEnabledAllOutputs(TIM1) ||
+        fabsf(g_foc.velocity_rad_s) >= 0.30f || g_gl30_align_box.heartbeat == 0u ||
+        !gl30_align_start(&g_align, (uint32_t)now, g_foc.theta_unwrapped_rad)) {
+      latch_fault(GL30_FAULT_STARTUP);
+    } else {
+      g_align_fed = (uint32_t)now;
+      g_align_token = token;
+      g_align_active = true;
+    }
+    __enable_irq();
+  }
+  g_gl30_align_box.ready = eligible && g_align.stage == GL30_ALIGN_IDLE &&
+                            !gl30_safety_fault_latched(&g_safety);
+  g_gl30_align_box.faults = g_safety.fault_bits;
+  g_gl30_align_box.bridge_off = bridge_is_off();
+  g_gl30_align_box.zero = g_align.zero_rad;
+  g_gl30_align_box.direction = g_align.direction;
+  __DMB();
+  g_gl30_align_box.stage = g_align.stage;
+}
+
+static void alignment_tick(uint32_t now) {
+  const uint32_t token = g_gl30_align_box.heartbeat;
+  if (token != g_align_token && token != 0u) {
+    g_align_token = token;
+    g_align_fed = now;
+  }
+  const bool ok = token != 0u && now - g_align_fed < 150000u &&
+      gl30_drv8316_outputs_enabled() && LL_TIM_IsEnabledAllOutputs(TIM1) &&
+      alignment_permitted();
+  gl30_align_step(&g_align, now, g_foc.theta_unwrapped_rad, g_foc.velocity_rad_s,
+                  g_align_id, ok);
+  if (g_align.stage != GL30_ALIGN_RUNNING || gl30_safety_fault_latched(&g_safety)) {
+    g_align_active = false;
+    hardware_safe_state();
+    if (g_align.stage != GL30_ALIGN_DONE) latch_fault(GL30_FAULT_STARTUP);
+    return;
+  }
+  g_align_field = g_align.field_rad > 3.14159265f ?
+                  g_align.field_rad - 6.28318531f : g_align.field_rad;
+  g_align_voltage = g_align.drive_v;
+}
+#endif
+
 void gl30_app_run_once(void) {
   const uint64_t now_us = gl30_timebase_now_us();
   uint32_t primask;
   bool faulted;
 
+  gl30_factory_encoder_service_offline(!g_driver_arm_in_progress &&
+      !LL_TIM_IsEnabledAllOutputs(TIM1) && !gl30_drv8316_outputs_enabled() &&
+      LL_GPIO_IsOutputPinSet(DRV8316_DRVOFF_GPIO_Port, DRV8316_DRVOFF_Pin) &&
+      LL_GPIO_IsInputPinSet(DRV8316_DRVOFF_GPIO_Port, DRV8316_DRVOFF_Pin));
+#if !GL30_R10_LOGIC_ONLY
+  if (!gl30_safety_fault_latched(&g_safety) &&
+      gl30_bq_step(&g_bq, (uint32_t)gl30_timebase_now_us()) > GL30_BQ_OK)
+    latch_fault(GL30_FAULT_VBUS);
+#endif
+#if GL30_R11_CALIBRATE
+  /* The calibration build has no UART torque path, even after success. */
+  (void)process_pending_control_request;
+  (void)process_pending_command;
+  g_pending_control_request_ready = false;
+  g_pending_command_ready = false;
+  service_alignment();
+#else
   process_pending_control_request();
   process_pending_command();
+#endif
+  const bool snapshot_due = g_monitor_due;
   run_monitor(now_us);
+  if (snapshot_due) {
+    update_swd_snapshot(now_us);
+  }
   send_telemetry();
 
   /* An IRQ fault must not be overwritten by a stale foreground ready state. */
@@ -1410,6 +1643,7 @@ void gl30_app_adc1_2_irq(void) {
   float current_b;
   float current_c;
   float zero[3];
+  bool pwm_ok = true;
 
   if (LL_ADC_IsActiveFlag_JEOS(ADC1) == 0u) {
     return;
@@ -1438,6 +1672,10 @@ void gl30_app_adc1_2_irq(void) {
   LL_ADC_ClearFlag_JEOS(ADC3);
 
   raw_to_volts = GL30_ADC_VREF_V / GL30_ADC_FULL_SCALE_COUNTS;
+  g_phase_adc_raw[0] = (uint16_t)raw_a;
+  g_phase_adc_raw[1] = (uint16_t)raw_b;
+  g_phase_adc_raw[2] = (uint16_t)raw_c;
+  g_bus_adc_raw = (uint16_t)raw_vbus;
   g_vbus_v = (float)raw_vbus * raw_to_volts * GL30_VBUS_DIVIDER_RATIO;
   g_motor_temperature_raw = (uint16_t)raw_temp;
   g_motor_temperature_sample_received = true;
@@ -1479,11 +1717,29 @@ void gl30_app_adc1_2_irq(void) {
   current_c = ((float)raw_c - zero[2]) *
               raw_to_volts / GL30_CSA_GAIN_V_PER_A;
 
+#if GL30_R11_CALIBRATE
+  if (g_align_active && gl30_drv8316_outputs_enabled()) {
+    if (fabsf(current_a) > 0.60f || fabsf(current_b) > 0.60f || fabsf(current_c) > 0.60f) {
+      latch_fault(GL30_FAULT_OVERCURRENT);
+      goto finish;
+    }
+    g_align_foc.theta_elec_rad = g_align_field;
+    const gl30_foc_output_t output = gl30_foc_voltage_tick(
+        &g_align_foc, current_a, current_b, current_c, g_vbus_v,
+        1.0f / (float)GL30_PWM_HZ, 0.28f, g_align_voltage, 0.0f);
+    g_align_id = output.i_d_a;
+    if (!output.valid || output.overcurrent) {
+      latch_fault(GL30_FAULT_OVERCURRENT);
+      goto finish;
+    }
+    pwm_ok = gl30_drv8316_commit_pwm(output.duty_a, output.duty_b, output.duty_c, cycle_start);
+  } else
+#endif
   if (!gl30_safety_torque_allowed(&g_safety) ||
       !gl30_drv8316_outputs_enabled()) {
     gl30_foc_force_zero(&g_foc);
     if (gl30_drv8316_outputs_enabled()) {
-      gl30_drv8316_set_duty(0.5f, 0.5f, 0.5f);
+      pwm_ok = gl30_drv8316_commit_pwm(0.5f, 0.5f, 0.5f, cycle_start);
     }
   } else {
     const gl30_foc_output_t output = gl30_foc_current_tick(
@@ -1494,10 +1750,24 @@ void gl30_app_adc1_2_irq(void) {
     } else if (!output.valid) {
       hardware_safe_state();
     } else {
-      gl30_drv8316_set_duty(output.duty_a, output.duty_b, output.duty_c);
+      pwm_ok = gl30_drv8316_commit_pwm(output.duty_a, output.duty_b, output.duty_c, cycle_start);
     }
   }
 
+  if (!pwm_ok) {
+    /* A simultaneous break can inhibit the writes before its ISR runs.
+     * Preserve the actual trip source across the driver's immediate off. */
+    if (LL_TIM_IsActiveFlag_BRK(TIM1) || !LL_GPIO_IsInputPinSet(GPIOB, LL_GPIO_PIN_12) ||
+        (g_safety.fault_bits & GL30_FAULT_HARDWARE_BKIN) != 0u) {
+      latch_fault(GL30_FAULT_HARDWARE_BKIN);
+    } else {
+      g_safety.foc_deadline_count++;
+      latch_fault(GL30_FAULT_FOC_DEADLINE);
+    }
+    g_last_isr_cycles = saturate_u16(DWT->CYCCNT - cycle_start);
+    g_control_progress++;
+    return;
+  }
   if (!g_trace_frozen) {
     const int16_t trace_sample[6] = {
         trace_i16(current_a, 1000.0f),
@@ -1548,6 +1818,9 @@ void gl30_app_tim6_irq(void) {
   encoder_ok = control_ready(&encoder, now_us, GL30_ENCODER_STALE_US);
   g_encoder_status = (uint16_t)encoder.status;
   was_active = g_safety.startup_state == GL30_STARTUP_ACTIVE;
+#if GL30_R11_CALIBRATE
+  was_active = was_active || g_align_active;
+#endif
   if (was_active && !encoder_ok) {
     latch_fault(GL30_FAULT_ENCODER);
     return;
@@ -1591,12 +1864,18 @@ void gl30_app_tim7_irq(void) {
     latch_fault(g_safety.fault_bits);
     return;
   }
+#if GL30_R11_CALIBRATE
+  if (g_align_active) alignment_tick((uint32_t)now_us);
+  if (!g_align_active && !g_driver_arm_in_progress && gl30_drv8316_outputs_enabled())
+    hardware_safe_state();
+#else
   gl30_haptic_tick_2k(&g_foc, gl30_safety_torque_allowed(&g_safety));
   g_haptic_measurement_us = now_us;
   if (!gl30_safety_torque_allowed(&g_safety) &&
       gl30_drv8316_outputs_enabled()) {
     hardware_safe_state();
   }
+#endif
   g_haptic_tick_divider++;
   g_telemetry_due = true;
   if ((g_haptic_tick_divider %

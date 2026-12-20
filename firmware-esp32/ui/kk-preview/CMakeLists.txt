@@ -52,6 +52,9 @@ add_executable(gl30_render_tests tests/render_tests.c)
 target_include_directories(gl30_render_tests PRIVATE "${KK_UI}/include" "${APP}/include" "${KK_OLED}/include" "${KK_OLED}/graphics" "${KK_OLED}/driver")
 target_link_libraries(gl30_render_tests PRIVATE gl30_preview gl30_model)
 add_test(NAME rgb565_and_ui COMMAND gl30_render_tests)
+add_executable(gl30_reminder_tests tests/reminder_tests.c)
+target_link_libraries(gl30_reminder_tests PRIVATE gl30_preview gl30_model)
+add_test(NAME reminder_clock_weather_host_volume COMMAND gl30_reminder_tests)
 
 set(MOTOR "${COMPONENTS}/gl30_motor")
 add_executable(gl30_motor_menu_tests tests/motor_menu_tests.c

@@ -23,10 +23,12 @@ typedef struct {
     uint8_t weather_fahrenheit;
     uint8_t feel_profile;
     uint8_t calendar_monday_first;
+    int8_t alarm_hour_offset; /* Relative to 07:00 local time. */
+    uint8_t alarm_minute;
 } gl30_preferences;
 
 /* NULL or invalid input returns false. Failure leaves all outputs unchanged.
- * Apply changes only the 13 preferences, never runtime or authorization state. */
+ * Apply changes only preferences, never runtime or authorization state. */
 bool gl30_preferences_capture(const gl30_model *model, gl30_preferences *out);
 bool gl30_preferences_apply(gl30_model *model, const gl30_preferences *preferences);
 bool gl30_preferences_equal(const gl30_preferences *a, const gl30_preferences *b);

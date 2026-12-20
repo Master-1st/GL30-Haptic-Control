@@ -166,6 +166,92 @@ static void healthy_unarmed_zero_heartbeat(void) {
           session.command.userTorqueLimitNm==0);
 }
 
+static void leased_startup_keeps_sending_zero_without_arming(void) {
+    gl30_esp_link_t link; gl30_menu_session session; gl30_menu_sample sample;
+    const uint64_t generation=UINT64_C(0x100000001);
+    const gl30_dial_request home={.mode=GL30_DIAL_NONE,.epoch=7u};
+    gl30_esp_link_init(&link);
+    gl30_menu_session_init(&session,91u);
+    session.command.leaseGeneration=generation;
+    gl30_menu_session_desire_dial(&session,&home,1000000u);
+    gl30_menu_session_frame_sent(&session,1000000u);
+    const uint32_t nonce=session.command.commandNonce;
+    const uint32_t states[]={GL30_STARTUP_POWER_CHECK,GL30_STARTUP_POWER_CHECK,
+        GL30_STARTUP_SELF_TEST,GL30_STARTUP_ENCODER_CHECK,GL30_STARTUP_DRIVER_CHECK,
+        GL30_STARTUP_ADC_ZERO_CHECK,GL30_STARTUP_FOC_ALIGN,GL30_STARTUP_FOC_ALIGN};
+    uint64_t now=1000000u;
+
+    for(unsigned i=0;i<sizeof(states)/sizeof(states[0]);i++) {
+        now+=10000u;
+        gl30_menu_session_desire_dial(&session,&home,now);
+        const bool encoder_ready=states[i]>=GL30_STARTUP_DRIVER_CHECK;
+        publish_fast(&link,states[i],0u,encoder_ready?1u:0u,0.25f,now);
+        const gl30_haptic_state_t applied={.commandNonce=nonce,.subPosition=0.25f,
+            .motorState=states[i],.status=encoder_ready?GL30_HAPTIC_STATE_ENCODER_VALID:0u,
+            .leaseGeneration=generation};
+        publish_haptic_state(&link,&applied,now);
+        CHECK(gl30_menu_session_step(&session,&link,now,&sample));
+        CHECK(!session.armed && !sample.valid && gl30_menu_session_command_is_zero(&session.command));
+        CHECK(session.command.commandNonce==nonce && session.command.leaseGeneration==generation);
+        gl30_menu_session_frame_sent(&session,now);
+    }
+    CHECK(!gl30_menu_session_zero_confirmed(&session,&link,nonce,1000000u,now));
+    const gl30_dial_request menu={.mode=GL30_DIAL_MENU,.epoch=8u};
+    gl30_menu_session_desire_dial(&session,&menu,now);
+    CHECK(gl30_menu_session_step(&session,&link,now,&sample));
+    CHECK(!session.armed && !sample.valid && gl30_menu_session_command_is_zero(&session.command));
+    gl30_menu_session_arm(&session,true);
+    (void)gl30_menu_session_step(&session,&link,now,&sample);
+    CHECK(!session.armed && !sample.valid && gl30_menu_session_command_is_zero(&session.command));
+}
+
+static void startup_zero_requires_fresh_unfaulted_owned_feedback(void) {
+    const uint64_t now=1000000u;
+    const uint64_t generation=UINT64_C(0x100000001);
+    const gl30_dial_request dial={.mode=GL30_DIAL_MENU,.epoch=7u};
+    const struct {
+        uint64_t ui_age,fast_age,haptic_age;
+        uint32_t fast_fault,haptic_fault,lease_status;
+        bool legacy,unleased,wrong_generation,haptic_fault_latched;
+    } cases[]={
+        {.legacy=true},
+        {.unleased=true},
+        {.wrong_generation=true},
+        {.ui_age=GL30_MENU_UI_TIMEOUT_US},
+        {.fast_age=GL30_MOTOR_FAST_FRESH_US},
+        {.haptic_age=GL30_MOTOR_FAST_FRESH_US},
+        {.fast_fault=GL30_FAULT_STARTUP},
+        {.haptic_fault=GL30_FAULT_DRIVER_SPI},
+        {.haptic_fault_latched=true},
+        {.lease_status=GL30_HAPTIC_STATE_CONTROL_RELEASED},
+        {.lease_status=GL30_HAPTIC_STATE_CONTROL_WAITING_ZERO}
+    };
+    for(unsigned i=0;i<sizeof(cases)/sizeof(cases[0]);i++) {
+        gl30_esp_link_t link; gl30_menu_session session; gl30_menu_sample sample;
+        gl30_esp_link_init(&link);
+        gl30_menu_session_init(&session,91u);
+        session.command.leaseGeneration=cases[i].unleased?0u:generation;
+        const uint64_t ui_at=now-cases[i].ui_age;
+        if(cases[i].legacy) gl30_menu_session_desire(&session,true,dial.epoch,ui_at);
+        else gl30_menu_session_desire_dial(&session,&dial,ui_at);
+        gl30_menu_session_frame_sent(&session,now-30000u);
+
+        const uint64_t fast_at=now-cases[i].fast_age;
+        const uint64_t haptic_at=now-cases[i].haptic_age;
+        const gl30_haptic_state_t applied={.commandNonce=session.command.commandNonce,
+            .subPosition=0.25f,.motorState=cases[i].haptic_fault_latched?
+                GL30_STARTUP_FAULT_LATCHED:GL30_STARTUP_FOC_ALIGN,.faultBits=cases[i].haptic_fault,
+            .status=GL30_HAPTIC_STATE_ENCODER_VALID|cases[i].lease_status,
+            .leaseGeneration=session.command.leaseGeneration+(cases[i].wrong_generation?1u:0u)};
+        if(haptic_at<fast_at) publish_haptic_state(&link,&applied,haptic_at);
+        publish_fast(&link,GL30_STARTUP_FOC_ALIGN,cases[i].fast_fault,1u,0.25f,fast_at);
+        if(haptic_at>=fast_at) publish_haptic_state(&link,&applied,haptic_at);
+        CHECK(link.has_fast && link.has_haptic && link.last_fast_us==fast_at && link.last_haptic_us==haptic_at);
+        CHECK(!gl30_menu_session_step(&session,&link,now,&sample));
+        CHECK(!session.armed && !sample.valid && gl30_menu_session_command_is_zero(&session.command));
+    }
+}
+
 static void zero_confirmation_requires_post_tx_fresh_matching_echo(void) {
     const uint64_t sent=100000u;
     gl30_motor_state_fast_t fast_state=zero_ready_fast();
@@ -420,16 +506,431 @@ static void motor_feedback_latched_fault_freshness_contract(void) {
     CHECK(session.armed && memcmp(&session,&session_before,sizeof(session))==0);
 }
 
+static void publish_dial_echo(gl30_esp_link_t *link,const gl30_haptic_command_t *command,
+                              int32_t position,float fraction,uint64_t now) {
+    gl30_haptic_state_t state={.profileId=command->profileId,
+        .commandNonce=command->commandNonce,.modeFlags=command->modeFlags,
+        .logicalPosition=position,.subPosition=fraction,.detentWidthRad=command->detentWidthRad,
+        .motorState=command->modeFlags?GL30_STARTUP_ACTIVE:GL30_STARTUP_READY,
+        .status=GL30_HAPTIC_STATE_ENCODER_VALID,.leaseGeneration=command->leaseGeneration};
+    if(command->modeFlags&GL30_HAPTIC_DETENT) state.status|=GL30_HAPTIC_STATE_DETENT_READY;
+    publish_haptic_state(link,&state,now);
+}
+
+static void publish_dial_request(gl30_menu_session *session,const gl30_model *ui,uint64_t now) {
+    gl30_dial_request request=gl30_model_dial_request(ui);
+    gl30_menu_session_desire_dial(session,&request,now);
+}
+
+static gl30_menu_sample step_dial(gl30_menu_session *session,const gl30_esp_link_t *link,uint64_t now) {
+    gl30_menu_sample sample;
+    CHECK(gl30_menu_session_step(session,link,now,&sample));
+    return sample;
+}
+
+static void arm_dial(gl30_menu_session *session,gl30_esp_link_t *link,const gl30_model *ui,
+                     float angle,uint64_t now) {
+    gl30_menu_session_init(session,91u);
+    gl30_esp_link_init(link);
+    session->command.leaseGeneration=UINT64_C(0x100000001);
+    publish_fast(link,GL30_STARTUP_READY,0,1,angle,now);
+    publish_dial_echo(link,&session->command,0,angle,now);
+    publish_dial_request(session,ui,now);
+    gl30_menu_session_arm(session,true);
+}
+
+static void echo_dial_zero(gl30_menu_session *session,gl30_esp_link_t *link,float angle,uint64_t now) {
+    CHECK(!step_dial(session,link,now-1u).valid);
+    CHECK(gl30_menu_session_command_is_zero(&session->command));
+    gl30_menu_session_frame_sent(session,now-1u);
+    publish_fast(link,GL30_STARTUP_READY,0,1,angle,now);
+    publish_dial_echo(link,&session->command,0,angle,now);
+    CHECK(!step_dial(session,link,now).valid);
+}
+
+static void dial_requires_current_echo_on_arm_and_mode_switch(void) {
+    gl30_menu_session session; gl30_esp_link_t link; gl30_model ui;
+    const uint64_t start=1000000u;
+    gl30_model_init(&ui,1000u,0);
+    gl30_model_open(&ui,GL30_VOLUME);
+    arm_dial(&session,&link,&ui,0.25f,start);
+    CHECK(!step_dial(&session,&link,start).valid);
+    CHECK(gl30_menu_session_command_is_zero(&session.command));
+    const gl30_haptic_command_t first_zero=session.command;
+    publish_dial_echo(&link,&session.command,0,0.25f,start+1u);
+    CHECK(!step_dial(&session,&link,start+1u).valid);
+    CHECK(gl30_menu_session_command_is_zero(&session.command));
+    gl30_menu_session_frame_sent(&session,start+2u);
+    publish_fast(&link,GL30_STARTUP_READY,0,1,0.25f,start+2u);
+    CHECK(!step_dial(&session,&link,start+2u).valid);
+    CHECK(gl30_menu_session_command_is_zero(&session.command));
+    echo_dial_zero(&session,&link,0.25f,start+3u);
+    CHECK(session.command.profileId==GL30_VOLUME_PROFILE_ID);
+
+    publish_dial_echo(&link,&session.command,0,0.0f,start+4u);
+    gl30_menu_session_frame_sent(&session,start+5u);
+    CHECK(!step_dial(&session,&link,start+5u).valid);
+    fast(&link,0.25f+session.command.detentWidthRad,start+6u);
+    publish_dial_echo(&link,&session.command,1,0.0f,start+6u);
+    gl30_menu_sample old_sample=step_dial(&session,&link,start+6u);
+    CHECK(old_sample.valid && old_sample.mode==GL30_DIAL_VOLUME && old_sample.position==43);
+
+    gl30_model_back(&ui);
+    publish_dial_request(&session,&ui,start+7u);
+    CHECK(!step_dial(&session,&link,start+7u).valid);
+    CHECK(gl30_menu_session_command_is_zero(&session.command));
+    const uint32_t switch_nonce=session.command.commandNonce;
+    gl30_menu_session_frame_sent(&session,start+7u);
+    gl30_model_open(&ui,GL30_TIMER);
+    publish_dial_request(&session,&ui,start+8u);
+    publish_fast(&link,GL30_STARTUP_READY,0,1,0.25f,start+8u);
+    publish_dial_echo(&link,&first_zero,0,0.25f,start+8u);
+    CHECK(!step_dial(&session,&link,start+8u).valid);
+    CHECK(gl30_menu_session_command_is_zero(&session.command));
+    CHECK(session.command.commandNonce==switch_nonce);
+    CHECK(!gl30_model_motor_dial(&ui,&old_sample) && ui.remaining_ms==0u);
+
+    echo_dial_zero(&session,&link,0.75f,start+9u);
+    CHECK(session.command.profileId==GL30_TIMER_EDIT_PROFILE_ID);
+    gl30_menu_session_frame_sent(&session,start+9u);
+    fast(&link,0.75f+session.command.detentWidthRad,start+10u);
+    publish_dial_echo(&link,&session.command,1,0.0f,start+10u);
+    gl30_menu_sample sample=step_dial(&session,&link,start+10u);
+    CHECK(sample.valid && sample.mode==GL30_DIAL_TIMER_EDIT);
+    CHECK(gl30_model_motor_dial(&ui,&sample) && ui.remaining_ms==60000u);
+    gl30_model_open(&ui,GL30_VOLUME);
+    CHECK(!gl30_model_motor_dial(&ui,&old_sample) && ui.volume==42);
+}
+
+static void dial_volume_holds_endpoints_through_detent_settling(void) {
+    gl30_menu_session session; gl30_esp_link_t link; gl30_model ui;
+    uint64_t now=1000000u;
+    const float origin=7.25f;
+    gl30_model_init(&ui,1000u,0);
+    gl30_model_open(&ui,GL30_VOLUME);
+    ui.volume_step_percent=5; /* A 42% origin does not sit on a 5% grid from either wall. */
+    arm_dial(&session,&link,&ui,origin,now);
+    echo_dial_zero(&session,&link,origin,now+1000u);
+    CHECK(session.command.profileId==GL30_VOLUME_PROFILE_ID);
+    CHECK(session.command.modeFlags==(GL30_HAPTIC_DETENT|GL30_HAPTIC_ENDSTOP));
+    CHECK(fabsf(session.command.endstopMaxRad-session.command.endstopMinRad-6.2831853f)<0.00001f);
+    const uint32_t nonce=session.command.commandNonce;
+    const struct { int32_t detent; float fraction; int value,wall; } samples[]={
+        {0,0.0f,42,0}, {-8,-0.5f,0,-1}, {-8,0.0f,0,0}, {-7,0.0f,7,0},
+        {11,0.7f,100,1}, {11,0.0f,100,0}, {10,0.0f,92,0}
+    };
+    now+=1000u;
+    for(unsigned i=0;i<sizeof(samples)/sizeof(samples[0]);i++) {
+        gl30_menu_session_frame_sent(&session,now);
+        now+=1000u;
+        gl30_model_tick(&ui,(uint32_t)(now/1000u));
+        publish_dial_request(&session,&ui,now);
+        float angle=origin+(samples[i].detent+samples[i].fraction)*session.command.detentWidthRad;
+        fast(&link,angle,now);
+        publish_dial_echo(&link,&session.command,samples[i].detent,samples[i].fraction,now);
+        gl30_menu_sample sample=step_dial(&session,&link,now);
+        CHECK(sample.valid && sample.session==nonce);
+        gl30_model_motor_dial(&ui,&sample);
+        CHECK(ui.volume==samples[i].value && ui.endstop==samples[i].wall);
+    }
+}
+
+static void dial_timer_follows_clock_yields_to_hand_and_returns_to_zero(void) {
+    gl30_menu_session session; gl30_esp_link_t link; gl30_model ui;
+    const uint64_t start=1000000u;
+    const float origin=2.0f;
+    gl30_model_init(&ui,1000u,0);
+    gl30_model_open(&ui,GL30_TIMER);
+    gl30_model_rotate(&ui,2);
+    gl30_model_primary(&ui);
+    arm_dial(&session,&link,&ui,origin,start);
+    echo_dial_zero(&session,&link,origin,start+1000u);
+    CHECK(session.command.profileId==GL30_TIMER_FOLLOW_PROFILE_ID);
+    CHECK(session.command.modeFlags==(GL30_HAPTIC_POSITION|GL30_HAPTIC_ENDSTOP));
+    gl30_menu_session_frame_sent(&session,start+1000u);
+
+    uint64_t now=start+250000u;
+    gl30_model_tick(&ui,1250u);
+    publish_dial_request(&session,&ui,now);
+    gl30_motor_state_fast_t motion={.angleRad=origin-0.0001f,.velocityRadPerSec=-0.002f,
+        .encoderStatus=1u,.motorState=GL30_STARTUP_ACTIVE,.torqueCmdNm=-0.001f};
+    publish_fast_state(&link,&motion,now);
+    publish_dial_echo(&link,&session.command,0,motion.angleRad,now);
+    gl30_menu_sample sample=step_dial(&session,&link,now);
+    CHECK(!sample.valid && !gl30_model_motor_dial(&ui,&sample));
+    CHECK(ui.remaining_ms==119750u);
+    const float expected_target=origin-249.0f*6.2831853f/3600000.0f;
+    CHECK(fabsf(session.command.targetPositionRad-expected_target)<0.00001f);
+    gl30_menu_session_frame_sent(&session,now);
+
+    /* Travel clears the distance threshold before the minimum takeover duration. */
+    motion.velocityRadPerSec=1.8f;
+    for(unsigned i=0;i<=8u;i++) {
+        now+=10000u;
+        motion.angleRad=origin+0.05f+0.018f*i;
+        publish_fast_state(&link,&motion,now);
+        publish_dial_echo(&link,&session.command,0,motion.angleRad,now);
+        CHECK(!step_dial(&session,&link,now).valid);
+        if(i<8u) {
+            CHECK(session.command.profileId==GL30_TIMER_FOLLOW_PROFILE_ID);
+            gl30_menu_session_frame_sent(&session,now);
+        }
+    }
+    CHECK(gl30_menu_session_command_is_zero(&session.command));
+    echo_dial_zero(&session,&link,motion.angleRad,now+1000u);
+    CHECK(session.command.profileId==GL30_TIMER_EDIT_PROFILE_ID);
+    gl30_menu_session_frame_sent(&session,now+1000u);
+
+    now+=2000u;
+    gl30_model_tick(&ui,(uint32_t)(now/1000u));
+    publish_dial_request(&session,&ui,now);
+    publish_fast_state(&link,&motion,now);
+    publish_dial_echo(&link,&session.command,1,0.375f,now);
+    const gl30_menu_sample manual=step_dial(&session,&link,now);
+    CHECK(manual.valid && manual.mode==GL30_DIAL_TIMER_FOLLOW);
+    CHECK(gl30_model_motor_dial(&ui,&manual));
+    CHECK(ui.remaining_ms==180000u-(now-start)/1000u);
+
+    now+=449000u;
+    gl30_model_tick(&ui,(uint32_t)(now/1000u));
+    publish_dial_request(&session,&ui,now);
+    fast(&link,motion.angleRad,now);
+    publish_dial_echo(&link,&session.command,1,0.375f,now);
+    sample=step_dial(&session,&link,now);
+    CHECK(sample.valid && !gl30_model_motor_dial(&ui,&sample));
+    CHECK(ui.remaining_ms==180000u-(now-start)/1000u);
+    now+=1000u;
+    fast(&link,motion.angleRad,now);
+    publish_dial_echo(&link,&session.command,1,0.375f,now);
+    CHECK(!step_dial(&session,&link,now).valid);
+    CHECK(gl30_menu_session_command_is_zero(&session.command));
+    echo_dial_zero(&session,&link,motion.angleRad,now+1000u);
+    CHECK(session.command.profileId==GL30_TIMER_FOLLOW_PROFILE_ID);
+    gl30_menu_session_frame_sent(&session,now+1000u);
+
+    /* Even a shaft still lagging near zero cannot keep the clock running. */
+    uint32_t last_ms=ui.now_ms+ui.remaining_ms-1u;
+    now=(uint64_t)last_ms*1000u;
+    gl30_model_tick(&ui,last_ms);
+    publish_dial_request(&session,&ui,now);
+    float physical_zero=session.command.endstopMinRad;
+    float lagging_angle=physical_zero+0.01f;
+    fast(&link,lagging_angle,now);
+    publish_dial_echo(&link,&session.command,0,lagging_angle,now);
+    CHECK(!step_dial(&session,&link,now).valid && ui.remaining_ms==1u);
+    CHECK(fabsf(session.command.targetPositionRad-physical_zero)<0.00001f);
+    now+=1000u;
+    fast(&link,lagging_angle,now);
+    publish_dial_echo(&link,&session.command,0,lagging_angle,now);
+    CHECK(!step_dial(&session,&link,now).valid);
+    CHECK(gl30_menu_session_command_is_zero(&session.command));
+    gl30_model_tick(&ui,last_ms+1u);
+    CHECK(!gl30_model_motor_dial(&ui,&manual) && ui.phase==GL30_DONE && ui.remaining_ms==0u);
+    publish_dial_request(&session,&ui,now);
+    echo_dial_zero(&session,&link,lagging_angle,now+1000u);
+    CHECK(session.command.profileId==GL30_TIMER_EDIT_PROFILE_ID);
+    CHECK(fabsf(session.command.endstopMinRad-lagging_angle)<0.00001f);
+}
+
+static void running_timer_can_reach_zero_at_a_wall_between_detents(void) {
+    gl30_model ui;
+    gl30_model_init(&ui,0u,0);
+    gl30_model_open(&ui,GL30_TIMER);
+    gl30_model_rotate(&ui,2);
+    gl30_model_primary(&ui);
+    gl30_model_tick(&ui,1000u);
+    CHECK(ui.remaining_ms==119000u);
+    gl30_dial_request dial=gl30_model_dial_request(&ui);
+    const gl30_dial_sample wall={.epoch=dial.epoch,.session=17u,.position=-1,
+        .valid=true,.mode=GL30_DIAL_TIMER_FOLLOW,.endstop=-1};
+    CHECK(gl30_model_motor_dial(&ui,&wall));
+    CHECK(ui.phase==GL30_DONE && ui.remaining_ms==0u);
+}
+
+static void dial_stop_retries_offline_and_fresh_frames_do_not_rearm(void) {
+    gl30_menu_session session; gl30_esp_link_t link; gl30_model ui;
+    uint64_t now=1000000u;
+    gl30_model_init(&ui,1000u,0);
+    gl30_model_open(&ui,GL30_VOLUME);
+    arm_dial(&session,&link,&ui,0.25f,now);
+    echo_dial_zero(&session,&link,0.25f,now+1000u);
+    gl30_menu_session_frame_sent(&session,now+1000u);
+    now+=2000u;
+    fast(&link,0.25f,now);
+    const gl30_haptic_command_t old_command=session.command;
+    publish_dial_echo(&link,&old_command,0,0.0f,now);
+    CHECK(step_dial(&session,&link,now).valid);
+
+    now+=GL30_MOTOR_FAST_FRESH_US;
+    gl30_menu_session_stop(&session);
+    const uint32_t stop_nonce=session.command.commandNonce;
+    CHECK(stop_nonce!=old_command.commandNonce);
+    CHECK(!step_dial(&session,&link,now).valid && gl30_menu_session_command_is_zero(&session.command));
+    CHECK(!step_dial(&session,&link,now+1u).valid && session.command.commandNonce==stop_nonce);
+    gl30_menu_session_frame_sent(&session,now+1u);
+    gl30_menu_sample sample;
+    CHECK(!gl30_menu_session_step(&session,&link,now+2u,&sample));
+
+    now+=1000u;
+    fast(&link,0.25f,now);
+    publish_dial_echo(&link,&old_command,0,0.0f,now);
+    CHECK(!step_dial(&session,&link,now).valid && gl30_menu_session_command_is_zero(&session.command));
+    CHECK(!session.armed);
+    gl30_menu_session_arm(&session,true);
+    echo_dial_zero(&session,&link,0.25f,now+1000u);
+    gl30_menu_session_frame_sent(&session,now+1000u);
+    now+=2000u;
+    fast(&link,0.25f,now);
+    publish_dial_echo(&link,&session.command,0,0.0f,now);
+    CHECK(step_dial(&session,&link,now).valid);
+
+    now+=GL30_MOTOR_FAST_FRESH_US;
+    fast(&link,0.25f,now); /* Fresh FAST cannot substitute for an expired applied profile. */
+    CHECK(!step_dial(&session,&link,now).valid && gl30_menu_session_command_is_zero(&session.command));
+    CHECK(!session.armed);
+}
+
+static void start_adjust_detents(gl30_menu_session *session,gl30_esp_link_t *link,
+                                 gl30_foc_state_t *motor,float angle,uint64_t now) {
+    echo_dial_zero(session,link,angle,now);
+    CHECK(session->command.profileId==GL30_MENU_PROFILE_ID);
+    CHECK(session->command.modeFlags==GL30_HAPTIC_DETENT);
+    CHECK(fabsf(session->command.detentWidthRad-0.26179939f)<0.000001f);
+    gl30_foc_init(motor);
+    gl30_foc_observer_tick_4k(motor,angle,true);
+    CHECK(gl30_foc_apply_command(motor,&session->command));
+    gl30_menu_session_frame_sent(session,now);
+}
+
+static gl30_dial_sample adjust_shaft_sample(gl30_menu_session *session,gl30_esp_link_t *link,
+                                           gl30_foc_state_t *motor,int detent,uint64_t now) {
+    float angle=session->command.targetPositionRad+detent*session->command.detentWidthRad;
+    gl30_foc_observer_tick_4k(motor,angle,true);
+    gl30_haptic_tick_2k(motor,true);
+    fast(link,motor->theta_unwrapped_rad,now);
+    publish_dial_echo(link,&session->command,motor->detent_position,motor->detent_fraction,now);
+    gl30_dial_sample sample=step_dial(session,link,now);
+    CHECK(sample.valid && sample.mode==GL30_DIAL_ADJUST && sample.position==detent);
+    return sample;
+}
+
+static int adjusted_value(const gl30_model *ui) {
+    if(ui->app==GL30_ALARM) return gl30_model_alarm_minute(ui);
+    if(ui->app==GL30_FEEL) return ui->feel_profile;
+    if(ui->app==GL30_LIGHTING || ui->settings_page==GL30_SETTINGS_LIGHT) return ui->light_effect;
+    return ui->settings_item;
+}
+
+static void dial_adjust_applies_signed_physical_steps_once(void) {
+    const struct { gl30_app app; bool light; int initial,forward,reverse; } cases[]={
+        {GL30_SETTINGS,false,0,1,4},
+        {GL30_ALARM,false,7*60,8*60,6*60},
+        {GL30_FEEL,false,0,1,2},
+        {GL30_LIGHTING,false,0,1,3},
+        {GL30_SETTINGS,true,0,1,3}
+    };
+    for(unsigned i=0;i<sizeof(cases)/sizeof(cases[0]);i++) {
+        gl30_model ui; gl30_menu_session session; gl30_esp_link_t link; gl30_foc_state_t motor;
+        uint64_t now=1000000u;
+        gl30_model_init(&ui,1000u,0);
+        gl30_model_open(&ui,cases[i].app);
+        if(cases[i].app==GL30_ALARM || cases[i].app==GL30_LIGHTING) gl30_model_primary(&ui);
+        if(cases[i].light) {
+            gl30_model_rotate(&ui,1);
+            gl30_model_primary(&ui);
+            gl30_model_primary(&ui);
+        }
+        CHECK(gl30_model_dial_request(&ui).mode==GL30_DIAL_ADJUST);
+        arm_dial(&session,&link,&ui,0.25f,now);
+        start_adjust_detents(&session,&link,&motor,0.25f,now+=1000u);
+
+        /* The shaft already moved before the owner received its first detent. */
+        gl30_dial_sample first=adjust_shaft_sample(&session,&link,&motor,2,now+=5000u);
+        gl30_model_tick(&ui,(uint32_t)(now/1000u));
+        CHECK(!gl30_model_motor_dial(&ui,&first) && adjusted_value(&ui)==cases[i].initial);
+        gl30_dial_sample next=adjust_shaft_sample(&session,&link,&motor,3,now+=5000u);
+        gl30_model_tick(&ui,(uint32_t)(now/1000u));
+        CHECK(gl30_model_motor_dial(&ui,&next) && adjusted_value(&ui)==cases[i].forward);
+        CHECK(!gl30_model_motor_dial(&ui,&first)); /* An earlier frame cannot undo the turn. */
+        gl30_model_rotate(&ui,1);
+        CHECK(adjusted_value(&ui)==cases[i].forward);
+
+        if(cases[i].app==GL30_FEEL) {
+            gl30_dial_request feel=gl30_model_dial_request(&ui);
+            feel.feel=(uint8_t)ui.feel_profile;
+            gl30_menu_session_desire_dial(&session,&feel,now);
+            start_adjust_detents(&session,&link,&motor,motor.theta_unwrapped_rad,now+=1000u);
+        }
+        next=adjust_shaft_sample(&session,&link,&motor,3,now+=5000u);
+        gl30_model_tick(&ui,(uint32_t)(now/1000u));
+        CHECK(!gl30_model_motor_dial(&ui,&next) && adjusted_value(&ui)==cases[i].forward);
+        next=adjust_shaft_sample(&session,&link,&motor,1,now+=5000u);
+        gl30_model_tick(&ui,(uint32_t)(now/1000u));
+        CHECK(gl30_model_motor_dial(&ui,&next) && adjusted_value(&ui)==cases[i].reverse);
+    }
+}
+
+static void dial_adjust_rejects_queued_turn_after_subpage_change_or_expiry(void) {
+    gl30_model ui; gl30_menu_session session; gl30_esp_link_t link; gl30_foc_state_t motor;
+    uint64_t now=1000000u;
+    gl30_model_init(&ui,1000u,0);
+    gl30_model_open(&ui,GL30_SETTINGS);
+    gl30_model_rotate(&ui,1);
+    arm_dial(&session,&link,&ui,0.25f,now);
+    start_adjust_detents(&session,&link,&motor,0.25f,now+=1000u);
+    gl30_dial_sample old=adjust_shaft_sample(&session,&link,&motor,2,now+=5000u);
+    gl30_model_tick(&ui,(uint32_t)(now/1000u));
+    CHECK(!gl30_model_motor_dial(&ui,&old));
+
+    gl30_model_primary(&ui);
+    CHECK(ui.settings_page==GL30_SETTINGS_LIGHT);
+    gl30_dial_request light=gl30_model_dial_request(&ui);
+    CHECK(light.mode==GL30_DIAL_ADJUST && light.epoch!=old.epoch);
+    CHECK(!gl30_model_motor_dial(&ui,&old));
+    gl30_model_rotate(&ui,1);
+    CHECK(ui.light_field==1);
+    gl30_menu_session_desire_dial(&session,&light,now);
+    start_adjust_detents(&session,&link,&motor,motor.theta_unwrapped_rad,now+=1000u);
+    gl30_dial_sample sample=adjust_shaft_sample(&session,&link,&motor,2,now+=5000u);
+    gl30_model_tick(&ui,(uint32_t)(now/1000u));
+    CHECK(sample.session!=old.session && sample.epoch==light.epoch);
+    CHECK(!gl30_model_motor_dial(&ui,&sample) && ui.light_field==1);
+
+    sample=adjust_shaft_sample(&session,&link,&motor,3,now+=5000u);
+    now+=GL30_MOTOR_FAST_FRESH_US-1000u;
+    gl30_model_tick(&ui,(uint32_t)(now/1000u));
+    CHECK(gl30_model_motor_dial(&ui,&sample) && ui.light_field==2);
+    sample=adjust_shaft_sample(&session,&link,&motor,4,now+=1000u);
+    now+=GL30_MOTOR_FAST_FRESH_US;
+    gl30_model_tick(&ui,(uint32_t)(now/1000u));
+    CHECK(!gl30_model_motor_dial(&ui,&sample) && ui.light_field==2);
+    gl30_model_rotate(&ui,-1);
+    CHECK(ui.light_field==1);
+
+    fast(&link,motor.theta_unwrapped_rad,now);
+    CHECK(!step_dial(&session,&link,now).valid);
+    CHECK(gl30_menu_session_command_is_zero(&session.command));
+}
+
 int main(void) {
     motor_feedback_projection_contract();
     motor_feedback_latched_fault_freshness_contract();
     haptic_wire_validation();
     healthy_unarmed_zero_heartbeat();
+    leased_startup_keeps_sending_zero_without_arming();
+    startup_zero_requires_fresh_unfaulted_owned_feedback();
     zero_confirmation_requires_post_tx_fresh_matching_echo();
     zero_confirmation_rejects_future_samples_and_zero_arguments();
     zero_confirmation_rejects_nonfinite_mutated_parsed_link();
     zero_confirmation_rejects_unhealthy_wire_fields();
     zero_confirmation_requires_every_command_config_field_zero_and_is_read_only();
+    dial_requires_current_echo_on_arm_and_mode_switch();
+    dial_volume_holds_endpoints_through_detent_settling();
+    dial_timer_follows_clock_yields_to_hand_and_returns_to_zero();
+    running_timer_can_reach_zero_at_a_wall_between_detents();
+    dial_stop_retries_offline_and_fresh_frames_do_not_rearm();
+    dial_adjust_applies_signed_physical_steps_once();
+    dial_adjust_rejects_queued_turn_after_subpage_change_or_expiry();
     gl30_esp_link_t link; gl30_menu_session session; gl30_menu_sample sample; gl30_model ui;
     gl30_esp_link_init(&link); gl30_menu_session_init(&session,UINT32_MAX-1);
     gl30_model_init(&ui,0,0); gl30_model_primary(&ui);

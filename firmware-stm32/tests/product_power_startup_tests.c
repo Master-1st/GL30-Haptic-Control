@@ -9,15 +9,29 @@
 #include "../control/current_zero.h"
 #include "../control/foc.h"
 #include "../drivers/board_sense.h"
+#include "../drivers/bq25798.h"
 #include "../drivers/drv8316.h"
 #include "../drivers/factory_encoder.h"
 #include "../haptics/haptics.h"
 #include "../protocol/v6_protocol.h"
 #include "../safety/safety_supervisor.h"
 
-/* The host fixture represents a board whose phase alignment was qualified. */
+#if GL30_R11_CALIBRATE
+#include <math.h>
+#include "../control/phase_align.h"
+#endif
+
+#ifndef GL30_R10_GATE_TEST
+#define GL30_R10_GATE_TEST 0
+#endif
+#if GL30_R10_GATE_TEST
+_Static_assert(GL30_ELECTRICAL_ZERO_VALID == 0u,
+               "R10 gate tests require the shipped unaligned configuration");
+#else
+/* The legacy host fixture represents a board whose phase alignment was qualified. */
 #undef GL30_ELECTRICAL_ZERO_VALID
 #define GL30_ELECTRICAL_ZERO_VALID 1u
+#endif
 
 #include "product_power_stage_under_test.inc"
 
@@ -71,6 +85,7 @@ static bool fake_nsleep_command;
 static bool fake_nsleep_pad;
 static bool fake_power_command;
 static bool fake_power_pad;
+static bool fake_supply_ok;
 static bool fake_drvoff_command;
 static bool fake_drvoff_pad;
 static bool fake_pb12_high;
@@ -109,6 +124,8 @@ static bool fake_arm_outputs_seen_at_tim7;
 static unsigned fake_masked_io_violations;
 static unsigned fake_gpio_set_count;
 static unsigned fake_gpio_reset_count;
+static unsigned fake_motor_enable_calls;
+static unsigned fake_nsleep_enable_calls;
 static unsigned fake_apply_calls;
 static unsigned fake_command_arm_calls;
 static unsigned fake_force_zero_calls;
@@ -257,9 +274,11 @@ static bool fake_gpio_output(int port, int pin) {
 static void fake_gpio_set(int port, int pin) {
   fake_gpio_set_count++;
   if (port == DRV8316_NSLEEP_GPIO_Port && pin == DRV8316_NSLEEP_Pin) {
+    fake_nsleep_enable_calls++;
     fake_nsleep_command = true;
     fake_nsleep_pad = true;
   } else if (port == MOTOR_PWR_EN_GPIO_Port && pin == MOTOR_PWR_EN_Pin) {
+    fake_motor_enable_calls++;
     fake_power_command = true;
     fake_power_pad = true;
   } else if (port == DRV8316_DRVOFF_GPIO_Port && pin == DRV8316_DRVOFF_Pin) {
@@ -519,6 +538,45 @@ bool gl30_drv8316_arm(uint32_t expected_off_generation) {
   return true;
 }
 
+static bool board_power_ready(void) { return fake_supply_ok; }
+
+#if GL30_R11_CALIBRATE
+static bool fake_alignment_done;
+
+void gl30_foc_init(gl30_foc_state_t *state) {
+  *state = (gl30_foc_state_t){0};
+}
+
+bool gl30_align_start(gl30_align_t *alignment, uint32_t now, float angle) {
+  (void)now;
+  (void)angle;
+  alignment->stage = GL30_ALIGN_RUNNING;
+  return true;
+}
+
+void gl30_align_step(gl30_align_t *alignment, uint32_t now, float angle,
+                    float speed, float current, bool permitted) {
+  (void)now;
+  (void)angle;
+  (void)speed;
+  (void)current;
+  if (!permitted) {
+    alignment->stage = GL30_ALIGN_ABORTED;
+  } else if (fake_alignment_done) {
+    alignment->stage = GL30_ALIGN_DONE;
+    alignment->zero_rad = 0.35f;
+    alignment->direction = -1.0f;
+  }
+}
+
+static bool adc_sample_is_fresh(uint64_t now_us);
+static bool encoder_is_healthy(void);
+static void hardware_safe_state(void);
+static void latch_fault(uint32_t fault_bit);
+#define __DMB() ((void)0)
+#include "product_alignment_under_test.inc"
+#endif
+
 #include "product_power_startup_under_test.inc"
 
 static void reset_fixture(void) {
@@ -536,6 +594,7 @@ static void reset_fixture(void) {
   fake_nsleep_pad = false;
   fake_power_command = false;
   fake_power_pad = false;
+  fake_supply_ok = true;
   fake_drvoff_command = true;
   fake_drvoff_pad = true;
   fake_pb12_high = true;
@@ -574,6 +633,8 @@ static void reset_fixture(void) {
   fake_masked_io_violations = 0u;
   fake_gpio_set_count = 0u;
   fake_gpio_reset_count = 0u;
+  fake_motor_enable_calls = 0u;
+  fake_nsleep_enable_calls = 0u;
   fake_apply_calls = 0u;
   fake_command_arm_calls = 0u;
   fake_force_zero_calls = 0u;
@@ -756,6 +817,35 @@ static void test_initial_gates_and_bus_timeout(void) {
             (g_safety.fault_bits & GL30_FAULT_VBUS) != 0u &&
             !fake_power_command && !fake_nsleep_command && fake_moe == false,
         "100 ms VM timeout latches VBUS and powers down before NSLEEP");
+  assert_failed_is_sticky();
+}
+
+static void test_supply_readiness_gates_startup(void) {
+  reset_fixture();
+  fake_supply_ok = false;
+  start_power_stage();
+  CHECK(g_power_stage == GL30_POWER_WAIT_LOGIC && g_safety.fault_bits == 0u &&
+            fake_motor_enable_calls == 0u && !fake_power_command &&
+            !fake_nsleep_command && !fake_moe,
+        "startup waits with the bridge off while the supply is unqualified");
+
+  fake_supply_ok = true;
+  refresh_inputs(2000u, 13.0f);
+  start_power_stage();
+  CHECK(g_power_stage == GL30_POWER_WAIT_BUS && fake_power_command &&
+            !fake_nsleep_command,
+        "a qualified supply allows the bus wait to begin");
+
+  fake_supply_ok = false;
+  refresh_inputs(2001u, 13.0f);
+  start_power_stage();
+  CHECK(g_power_stage == GL30_POWER_FAILED &&
+            (g_safety.fault_bits & GL30_FAULT_VBUS) != 0u &&
+            !fake_power_command && !fake_power_pad &&
+            !fake_nsleep_command && !fake_moe && !fake_driver_outputs,
+        "losing supply qualification during the bus wait latches VBUS and powers off");
+
+  fake_supply_ok = true;
   assert_failed_is_sticky();
 }
 
@@ -1414,10 +1504,217 @@ static void test_watchdog_requires_progress_and_safe_state(void) {
         "watchdog refresh interval remains at least 10 ms");
 }
 
+#if GL30_R11_CALIBRATE
+static void prepare_alignment_fixture(void) {
+  reset_fixture();
+  fake_alignment_done = false;
+  g_gl30_align_box = (align_box_t){0};
+  g_align = (gl30_align_t){0};
+  g_align_active = false;
+  g_align_voltage = 0.0f;
+  g_align_field = 0.0f;
+  g_align_id = 0.35f;
+  g_align_token = g_align_fed = 0u;
+  g_power_stage = GL30_POWER_COMPLETE;
+  g_safety.startup_state = GL30_STARTUP_FOC_ALIGN;
+  g_current_zero.state = GL30_CURRENT_ZERO_READY;
+  g_foc.observer_initialized = true;
+  fake_driver_verified = true;
+  fake_driver_configured = true;
+  service_alignment();
+  CHECK(g_gl30_align_box.ready == 1u && g_gl30_align_box.bridge_off == 1u,
+        "an uncommissioned, qualified fixture advertises alignment readiness");
+}
+
+static void request_alignment(uint32_t token) {
+  g_gl30_align_box.heartbeat = token;
+  g_gl30_align_box.request = 0x414c4947u;
+  service_alignment();
+}
+
+static void test_alignment_rejects_an_inactive_heartbeat_or_supply(void) {
+  prepare_alignment_fixture();
+  request_alignment(0u);
+  CHECK(g_gl30_align_box.request == 0u && g_align.stage == GL30_ALIGN_IDLE &&
+            fake_command_arm_calls == 0u && !fake_moe && !fake_driver_outputs,
+        "a zero heartbeat consumes the request without enabling the bridge");
+
+  fake_supply_ok = false;
+  request_alignment(1u);
+  CHECK(g_gl30_align_box.ready == 0u && g_align.stage == GL30_ALIGN_IDLE &&
+            fake_command_arm_calls == 0u && !fake_moe && !fake_driver_outputs,
+        "an unqualified supply blocks a live request");
+}
+
+static void test_alignment_starts_and_closes_the_bridge_on_completion(void) {
+  prepare_alignment_fixture();
+  request_alignment(1u);
+  CHECK(g_align.stage == GL30_ALIGN_RUNNING && g_align_active &&
+            g_gl30_align_box.stage == GL30_ALIGN_RUNNING && g_gl30_align_box.ready == 0u &&
+            fake_command_arm_calls == 1u && fake_moe && fake_driver_outputs,
+        "a live request with healthy inputs enables alignment once");
+
+  const uint64_t started = fake_now_us;
+  g_gl30_align_box.heartbeat = 2u;
+  refresh_inputs(started + 149500u, 13.0f);
+  alignment_tick((uint32_t)fake_now_us);
+  refresh_inputs(started + 150000u, 13.0f);
+  alignment_tick((uint32_t)fake_now_us);
+  CHECK(g_align_active && fake_moe && fake_driver_outputs,
+        "a new heartbeat keeps alignment active past the first token's deadline");
+
+  fake_alignment_done = true;
+  refresh_inputs(fake_now_us + 500u, 13.0f);
+  alignment_tick((uint32_t)fake_now_us);
+  CHECK(g_align.stage == GL30_ALIGN_DONE && !g_align_active && g_safety.fault_bits == 0u &&
+            !fake_moe && !fake_driver_outputs && fake_drvoff_pad && fake_drvoff_command,
+        "successful alignment immediately shuts down the bridge and retains success");
+  service_alignment();
+  CHECK(g_gl30_align_box.bridge_off == 1u && g_gl30_align_box.stage == GL30_ALIGN_DONE &&
+            g_gl30_align_box.direction == -1.0f && g_gl30_align_box.zero == 0.35f,
+        "the mailbox reports the reverse direction and phase zero after shutdown");
+}
+
+static void test_running_alignment_loses_authorization(void) {
+  const struct {
+    uint32_t token;
+    uint32_t elapsed_us;
+    bool supply_ok;
+    const char *message;
+  } cases[] = {
+      {0u, 500u, true, "clearing the heartbeat stops alignment immediately"},
+      {1u, 150000u, true, "an unchanged heartbeat stops alignment at 150 ms"},
+      {1u, 500u, false, "losing the supply stops an active alignment"},
+  };
+  for (unsigned i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    prepare_alignment_fixture();
+    request_alignment(1u);
+    const uint64_t started = fake_now_us;
+    if (cases[i].elapsed_us == 150000u) {
+      refresh_inputs(started + 149999u, 13.0f);
+      alignment_tick((uint32_t)fake_now_us);
+      CHECK(g_align_active && fake_moe && fake_driver_outputs,
+            "the heartbeat remains valid one microsecond before expiry");
+    }
+    g_gl30_align_box.heartbeat = cases[i].token;
+    fake_supply_ok = cases[i].supply_ok;
+    refresh_inputs(started + cases[i].elapsed_us, 13.0f);
+    alignment_tick((uint32_t)fake_now_us);
+    CHECK(g_align.stage == GL30_ALIGN_ABORTED && !g_align_active &&
+              !fake_moe && !fake_driver_outputs && fake_drvoff_pad && fake_drvoff_command &&
+              (g_safety.fault_bits & GL30_FAULT_STARTUP) != 0u,
+          cases[i].message);
+  }
+}
+
+#elif GL30_R10_GATE_TEST && GL30_R10_LOGIC_ONLY
+static void test_r10_logic_only_keeps_motor_power_off(void) {
+  reset_fixture();
+  establish_test_control_lease();
+  for (uint64_t now_us = 1000u; now_us <= 31000u; now_us += 10000u) {
+    refresh_inputs(now_us, 13.0f);
+    g_monitor_due = true;
+    run_monitor(now_us);
+  }
+  queue_pending_torque_command(1u, fake_now_us, 0.030f);
+  process_pending_command();
+
+  CHECK(g_safety.encoder_ok && g_safety.power_ok && fake_apply_calls == 1u &&
+            !gl30_safety_fault_latched(&g_safety),
+        "logic-only mode observes healthy feedback and accepts a valid host command");
+  CHECK(g_power_stage == GL30_POWER_WAIT_LOGIC &&
+            fake_motor_enable_calls == 0u && fake_nsleep_enable_calls == 0u &&
+            !fake_power_command && !fake_power_pad &&
+            !fake_nsleep_command && !fake_nsleep_pad,
+        "logic-only mode never requests VM or wakes the driver");
+  CHECK(fake_configure_calls == 0u && fake_verify_calls == 0u &&
+            fake_command_arm_calls == 0u && !fake_moe && !fake_driver_outputs &&
+            fake_drvoff_command && fake_drvoff_pad &&
+            !gl30_safety_torque_allowed(&g_safety),
+        "logic-only mode keeps DRVOFF asserted and the bridge disabled");
+}
+
+static void check_r10_logic_only_fault(bool *readback, bool unsafe_value,
+                                      const char *message) {
+  reset_fixture();
+  *readback = unsafe_value;
+  g_monitor_due = true;
+  run_monitor(fake_now_us);
+  CHECK(g_safety.fault_bits == GL30_FAULT_STARTUP &&
+            g_safety.startup_state == GL30_STARTUP_FAULT_LATCHED &&
+            g_power_stage == GL30_POWER_FAILED && !fake_fault_pin_high,
+        message);
+  CHECK(!fake_power_command && !fake_nsleep_command && fake_drvoff_command &&
+            !fake_moe && !fake_driver_outputs &&
+            fake_motor_enable_calls == 0u && fake_nsleep_enable_calls == 0u,
+        "a logic-only startup fault commands the safe hardware levels");
+}
+
+static void test_r10_logic_only_faults_on_unsafe_readback(void) {
+  check_r10_logic_only_fault(&fake_power_pad, true,
+                            "VM enable pad high latches a startup fault in logic-only mode");
+  check_r10_logic_only_fault(&fake_nsleep_pad, true,
+                            "NSLEEP pad high latches a startup fault in logic-only mode");
+  check_r10_logic_only_fault(&fake_drvoff_pad, false,
+                            "DRVOFF pad low latches a startup fault in logic-only mode");
+  check_r10_logic_only_fault(&fake_moe, true,
+                            "an unexpected MOE latches a startup fault in logic-only mode");
+}
+#elif GL30_R10_GATE_TEST
+static void test_r10_unaligned_preparation_cannot_arm(void) {
+  reset_fixture();
+  advance_to_wait_zero();
+  const uint64_t zero_start_us = fake_now_us;
+  const uint16_t raw[3] = {2048u, 2048u, 2048u};
+  (void)update_current_zero(raw, NULL);
+  for (unsigned i = 0u; i < GL30_ADC_ZERO_CAL_SAMPLES; ++i) {
+    refresh_inputs(zero_start_us + GL30_ADC_ZERO_SETTLE_US + i * 25u,
+                   13.0f);
+    (void)update_current_zero(raw, NULL);
+  }
+  CHECK(g_current_zero.state == GL30_CURRENT_ZERO_READY &&
+            g_current_zero.count == GL30_ADC_ZERO_CAL_SAMPLES,
+        "the powered R10 fixture completes current-zero qualification");
+
+  g_monitor_due = true;
+  run_monitor(fake_now_us);
+  CHECK(g_power_stage == GL30_POWER_COMPLETE && fake_power_pad && fake_nsleep_pad &&
+            fake_driver_configured && fake_driver_verified &&
+            fake_configure_calls == 1u && fake_verify_calls == 1u &&
+            !fake_moe && !fake_driver_outputs,
+        "the powered R10 mode completes idle driver preparation with the bridge disabled");
+  CHECK(g_safety.startup_state == GL30_STARTUP_FOC_ALIGN &&
+            g_safety.power_ok && g_safety.self_test_ok && g_safety.encoder_ok &&
+            g_safety.driver_ok && g_safety.adc_zero_ok &&
+            !g_safety.alignment_ok && g_arm_ready_since_us == 0u,
+        "the shipped electrical-zero gate prevents READY after all other startup checks pass");
+
+  establish_test_control_lease();
+  queue_pending_torque_command(1u, fake_now_us, 0.030f);
+  process_pending_command();
+  CHECK(fake_apply_calls == 1u && fake_command_arm_calls == 0u &&
+            g_safety.startup_state == GL30_STARTUP_FOC_ALIGN &&
+            !g_safety.arm_requested && !gl30_safety_torque_allowed(&g_safety) &&
+            !fake_moe && !fake_driver_outputs,
+        "a valid positive torque command cannot activate the unaligned R10 bridge");
+}
+#endif
+
 int main(void) {
   reset_fixture();
+#if GL30_R11_CALIBRATE
+  test_alignment_rejects_an_inactive_heartbeat_or_supply();
+  test_alignment_starts_and_closes_the_bridge_on_completion();
+  test_running_alignment_loses_authorization();
+#elif GL30_R10_GATE_TEST && GL30_R10_LOGIC_ONLY
+  test_r10_logic_only_keeps_motor_power_off();
+  test_r10_logic_only_faults_on_unsafe_readback();
+#elif GL30_R10_GATE_TEST
+  test_r10_unaligned_preparation_cannot_arm();
+#else
   test_ordered_preparation_stays_unarmed();
   test_initial_gates_and_bus_timeout();
+  test_supply_readiness_gates_startup();
   test_startup_fault_inputs_and_zero_timeout();
   test_driver_failures_and_mid_operation_emergency();
   test_irq_restore_and_primask_preservation();
@@ -1434,6 +1731,7 @@ int main(void) {
   test_drvoff_pad_low_is_not_hidden_by_high_odr();
   test_watchdog_reset_latches_and_prevents_retry();
   test_watchdog_requires_progress_and_safe_state();
+#endif
   printf("product power startup: %u checks, %u failed\n", checks, failed);
   return failed == 0u ? 0 : 1;
 }

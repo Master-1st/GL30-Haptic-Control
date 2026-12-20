@@ -52,6 +52,8 @@ bool gl30_drv8316_arm(uint32_t expected_off_generation);
 void gl30_drv8316_invalidate_configuration(void);
 /* ISR-safe; ordinary safe-off preserves a completed register configuration. */
 void gl30_drv8316_safe_off(void);
+/* Only the ISR may issue a live vector. set_duty is for output-off setup. */
+bool gl30_drv8316_commit_pwm(float a, float b, float c, uint32_t cycle_start);
 void gl30_drv8316_set_duty(float duty_a, float duty_b, float duty_c);
 bool gl30_drv8316_read_register(uint8_t address, uint8_t *data);
 bool gl30_drv8316_read_faults(gl30_drv8316_status_t *out);

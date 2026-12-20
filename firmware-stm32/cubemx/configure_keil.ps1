@@ -62,7 +62,7 @@ $generatedDefine =
   "INSTRUCTION_CACHE_ENABLE=1,DATA_CACHE_ENABLE=1,STM32G474xx"
 $configuredDefine = $generatedDefine.Replace(
   "USE_FULL_LL_DRIVER,",
-  "USE_FULL_LL_DRIVER,GL30_BUILD_ONLY=0,")
+  "USE_FULL_LL_DRIVER,GL30_BUILD_ONLY=0,GL30_R10_LOGIC_ONLY=1,")
 $generatedIncludes =
   "../Core/Inc;../Drivers/STM32G4xx_HAL_Driver/Inc;" +
   "../Drivers/CMSIS/Device/ST/STM32G4xx/Include;../Drivers/CMSIS/Include"
@@ -183,6 +183,16 @@ $group = @(
   "              <FileName>ina228.c</FileName>",
   "              <FileType>1</FileType>",
   "              <FilePath>../../../drivers/ina228.c</FilePath>",
+  "            </File>",
+  "            <File>",
+  "              <FileName>bq25798.c</FileName>",
+  "              <FileType>1</FileType>",
+  "              <FilePath>../../../drivers/bq25798.c</FilePath>",
+  "            </File>",
+  "            <File>",
+  "              <FileName>phase_align.c</FileName>",
+  "              <FileType>1</FileType>",
+  "              <FilePath>../../../control/phase_align.c</FilePath>",
   "            </File>",
   "            <File>",
   "              <FileName>veml7700.c</FileName>",
