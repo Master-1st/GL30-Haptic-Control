@@ -1154,21 +1154,22 @@ static void lighting(const gl30_model *s) {
         if(i==0) {
             for(int k=-2;k<=2;k++) {
                 int h=3+(2-abs(k))*5;
-                line(103+6*k,y-h,103+6*k,y+h,3,ink);
+                const float x=(float)(103+6*k);
+                line(x,(float)(y-h),x,(float)(y+h),3,ink);
             }
         } else if(i==1) {
-            circle(97,y+5,8,0xff8471);
-            circle(110,y+5,8,0x56dda4);
-            circle(103,y-6,8,0x749cff);
+            circle(97,(float)y+5,8,0xff8471);
+            circle(110,(float)y+5,8,0x56dda4);
+            circle(103,(float)y-6,8,0x749cff);
         } else {
-            circle(103,y,7,ink);
+            circle(103,(float)y,7,ink);
             for(int k=0;k<8;k++)
                 line(103+11*oct_sin[k],y+11*oct_cos[k],103+15*oct_sin[k],y+15*oct_cos[k],2,ink);
         }
         text(136,y-16,fields[i],gl30_font_body,active?WHITE:MUTED);
         int w=gl30_type_width(GL30_TYPE_BODY,values[i]);
         text(360-w,y-16,values[i],gl30_font_body,i==1?tint:ink);
-        if(active && s->light_editing) line(360-w,y+23,360,y+23,3,ink);
+        if(active && s->light_editing) line(360.0f-w,(float)y+23,360,(float)y+23,3,ink);
     }
 }
 static void alarm_page(const gl30_model *s) {
@@ -1186,7 +1187,7 @@ static void alarm_page(const gl30_model *s) {
     centered(199,":",gl30_font_digits,MUTED);
     centered_at(minute_x,199,minute,gl30_font_digits,s->alarm_field==GL30_ALARM_MINUTE?selected:WHITE);
     if(s->alarm_field!=GL30_ALARM_SWITCH) {
-        int x=s->alarm_field==GL30_ALARM_HOUR?hour_x:minute_x;
+        const float x=(float)(s->alarm_field==GL30_ALARM_HOUR?hour_x:minute_x);
         line(x-32,276,x+32,276,4,selected);
     }
     const char *status=s->alarm_enabled?tr(s,"Reminder on","提醒开启"):tr(s,"Reminder off","提醒关闭");
@@ -1307,7 +1308,7 @@ static void setting_wheel(const gl30_model *s,bool functions,uint32_t accent) {
     for(int i=0;i<count;i++) {
         float mid=90.0f+(i-count/2)*(count==5?14.0f:11.0f);
         float h=(i==selected)?4.7f:2.7f;
-        arc(233,233,216,mid-h,2*h,i==selected?5:3,i==selected?accent:0x303943);
+        arc(233,233,216,mid-h,2*h,i==selected?5.0f:3.0f,i==selected?accent:0x303943);
     }
 }
 static void setting_meter(float y,int percent,uint32_t color) {
@@ -1339,7 +1340,7 @@ static void settings_root(const gl30_model *s) {
     case 1:
         centered_at(287,231,effect_name(s,s->light_effect),gl30_font_body,colors[s->light_color]);
         for(int i=0;i<6;i++) {
-            int x=212+30*i;
+            const float x=(float)(212+30*i);
             circle(x,307,9,colors[i]);
             if(s->light_color==i) arc(x,307,13,0,360,2,WHITE);
         }
@@ -1380,8 +1381,8 @@ static void settings_language(const gl30_model *s) {
         int y=239+66*i;
         bool selected=i==(int)s->language;
         text(137,y,i?"中文":"English",gl30_font_body,selected?WHITE:MUTED);
-        arc(326,y+16,13,0,360,2,selected?0x70caff:TRACK);
-        if(selected) circle(326,y+16,8,0x70caff);
+        arc(326,(float)y+16,13,0,360,2,selected?0x70caff:TRACK);
+        if(selected) circle(326,(float)y+16,8,0x70caff);
     }
     centered(375,tr(s,"Rotate to select","旋转选择"),gl30_font_small,MUTED);
 }
@@ -1407,9 +1408,9 @@ static void settings_help(const gl30_model *s) {
         /* Contact point and feedback rings. The held gesture fills an arc. */
         int n=item==2?2:1;
         for(int i=0;i<n;i++) {
-            float x=233+(i*2+1-n)*29;
-            arc(x,172,n==2?24:34,0,360,3,ink);
-            circle(x,172,n==2?13:19,WHITE);
+            float x=(float)(233+(i*2+1-n)*29);
+            arc(x,172,n==2?24.0f:34.0f,0,360,3,ink);
+            circle(x,172,n==2?13.0f:19.0f,WHITE);
         }
         if(item==3) {
             arc(233,172,50,0,360,6,0x214943);
@@ -1419,7 +1420,7 @@ static void settings_help(const gl30_model *s) {
     centered(261,title[item],gl30_font_title,WHITE);
     centered(317,desc[item],gl30_font_body,ink);
     for(int i=0;i<4;i++) {
-        int x=185+i*32;
+        const float x=(float)(185+i*32);
         if(i==item) line(x-6,387,x+6,387,7,ink);
         else circle(x,387,3.5f,0x45515a);
     }
@@ -1443,7 +1444,7 @@ static void settings_function(const gl30_model *s) {
     centered_at(287,218,label,gl30_font_small,MUTED);
     centered_at(287,254,value,gl30_font_title,ink);
     if(s->settings_editing) {
-        int h=gl30_type_width(GL30_TYPE_TITLE,value)/2+25;
+        const float h=(float)(gl30_type_width(GL30_TYPE_TITLE,value)/2+25);
         for(int i=-1;i<=1;i+=2) {
             line(287+i*h,274,287+i*(h-8),265,3,ink);
             line(287+i*h,274,287+i*(h-8),283,3,ink);
@@ -1452,7 +1453,7 @@ static void settings_function(const gl30_model *s) {
     if(app==GL30_STOPWATCH || app==GL30_ALARM) {
         bool on=app==GL30_ALARM?s->alarm_enabled:s->stopwatch_show_centis;
         line(272,330,302,330,29,on?0x26be85:0x3c4851);
-        circle(on?302:272,330,11,WHITE);
+        circle(on?302.0f:272.0f,330,11,WHITE);
     } else {
         int steps=app==GL30_VOLUME?s->volume_step_percent:s->timer_step_minutes;
         int count=(app==GL30_WEATHER || app==GL30_CALENDAR)?2:3;
@@ -1460,7 +1461,7 @@ static void settings_function(const gl30_model *s) {
                 app==GL30_CALENDAR?s->calendar_monday_first:
                 app==GL30_FEEL?s->feel_profile:(steps==1?0:steps==5?1:2);
         for(int i=0;i<count;i++) {
-            float x=287+46*i-23*(count-1);
+            float x=(float)(287+46*i-23*(count-1));
             line(x-16,330,x+16,330,6,pos==i?ink:TRACK);
         }
     }

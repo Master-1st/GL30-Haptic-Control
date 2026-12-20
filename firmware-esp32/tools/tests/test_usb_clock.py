@@ -119,9 +119,9 @@ class UsbClockTests(unittest.TestCase):
     def test_port_number_can_change_but_board_identity_must_match(self):
         ports = [SimpleNamespace(device='COM4', vid=0x0483, pid=0x374e, serial_number='OTHER'),
                  SimpleNamespace(device='COM11', vid=0x303a, pid=0x1001, serial_number='OTHER'),
-                 SimpleNamespace(device='COM15', vid=0x303a, pid=0x1001, serial_number='ac:27:6e:d2:f6:5c')]
+                 SimpleNamespace(device='COM15', vid=0x303a, pid=0x1001, serial_number='02:00:00:00:00:ab')]
         with patch.object(usb_clock.list_ports, 'comports', return_value=ports):
-            self.assertEqual(usb_clock.find_device('AC:27:6E:D2:F6:5C'), 'COM15')
+            self.assertEqual(usb_clock.find_device('02:00:00:00:00:AB'), 'COM15')
             self.assertIsNone(usb_clock.find_device('MISSING'))
 
 

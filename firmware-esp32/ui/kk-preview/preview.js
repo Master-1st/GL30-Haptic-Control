@@ -28,8 +28,18 @@ async function frame(){
    screen.style.filter=`brightness(${state.screen_brightness/100})`;
    lightRing(state);frameCount++;
    document.getElementById('pageName').textContent=state.off?'屏幕休眠':state.page===0?'主页':state.page===1?'环形菜单':names[state.app];
-   document.getElementById('value').textContent=state.page===1?names[state.menu]:state.page===2&&state.app===0?state.time:state.page===2&&state.app===1?state.volume+'%':state.page===2&&state.app===2?state.stopwatch:state.off?'轻按唤醒':'GL30';
-   document.getElementById('feedback').textContent=state.endstop?'已到'+(state.endstop<0?'下':'上')+'限 · 力反馈意图':state.page===2&&state.app===0&&state.phase===1?'自动回旋 · 运行中可以手动调整':'单击确定，双击后退';
+   const two=v=>String(v).padStart(2,'0');
+   const alarm=two(Math.floor(state.alarm_minute/60))+':'+two(state.alarm_minute%60);
+   const temperature=state.weather_temp_tenths_c/10;
+   const weather=state.weather_valid?(state.weather_fahrenheit?(temperature*1.8+32).toFixed(1)+' °F':temperature.toFixed(1)+' °C'):'暂无天气';
+   const values=[state.time,state.muted?'静音':state.volume+'%',state.stopwatch,alarm,weather,
+                 ['轻柔','标准','清晰'][state.feel_profile],'设置','日历',state.light_brightness+'%'];
+   document.getElementById('value').textContent=state.off?'轻按唤醒':state.alarm_ringing?alarm:
+       state.page===1?names[state.menu]:state.page===2?values[state.app]:'GL30';
+   document.getElementById('feedback').textContent=state.alarm_ringing?'闹钟到点，轻点关闭':
+       state.endstop?'已到'+(state.endstop<0?'下':'上')+'限':
+       state.page===2&&state.app===0&&state.phase===1?'倒计时中，滚轮可调时间':
+       state.page===2&&state.app===3?(state.alarm_enabled?'提醒已开启':'提醒已关闭'):'单击确认，双击返回';
    document.getElementById('technical').textContent=`C frame ${state.frame_id} · display_error ${state.display_error} · target ${state.angle.toFixed(1)}°`;
    document.getElementById('connection').textContent='C RENDERER CONNECTED';
  }catch(e){document.getElementById('connection').textContent='预览服务未连接'}
